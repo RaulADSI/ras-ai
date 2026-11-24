@@ -18,15 +18,41 @@ from scripts.ingestion.amex_ledger_adapter import read_annotated_amex_csv
 from scripts.persistence.ledger import connect
 from scripts.provenance_reconciliation import initialize_registry, seed_pending, ready_for_rerun
 from scripts.amex_decisions import load_decisions, legacy_confirmations, apply_decisions
+from scripts import batch_registry
 
 
-def _execute(root, source_path, confirmations, fingerprint):
+def _statement_period(source_path):
+    raw=read_annotated_amex_csv(source_path,account_ref='AMEX',currency='USD')
+    return batch_registry.statement_period(raw['records'])
+
+
+def _precheck(source_path, confirmations, history, period):
+    """Validaciones deterministas antes de registrar un intento.
+
+    Un bloqueo aquí no deja una ejecución interrumpida que requiera recuperación.
+    """
+    import tempfile
+    from scripts.ingestion.legacy_business_adapter import apply_legacy_business_rules
+    from scripts.rules_manager import RulesManager
+    raw=read_annotated_amex_csv(source_path,account_ref='AMEX',currency='USD')
+    plan=apply_legacy_business_rules(raw,RulesManager())
+    if history:
+        batch_registry.guard_duplicates(plan,history)
+    app=read_appfolio_ledger(VENDOR_LEDGER)
+    with tempfile.TemporaryDirectory() as scratch:
+        (Path(scratch)/'inbox').mkdir()
+        apply_decisions(confirmations,plan,app['invoices'],scratch,lookup_vendor_alias,period=period)
+
+
+def _execute(root, source_path, confirmations, fingerprint, *, history=None, period=None):
     from scripts.ingestion.legacy_business_adapter import apply_legacy_business_rules
     from scripts.rules_manager import RulesManager
     raw=read_annotated_amex_csv(source_path,account_ref='AMEX',currency='USD')
     assert raw['records'] and not raw['exceptions'], raw['audit']
     plan=apply_legacy_business_rules(raw,RulesManager())
     assert plan['records']
+    if history:
+        batch_registry.guard_duplicates(plan,history)
     classes={};identities={}
     for i,detail in enumerate(plan['details'],1):
      rule=dict(property_code=detail['property_resolved'],vendor_name=detail['vendor_name'],gl_account=detail['gl_account'],cash_account=detail['cash_account'],description=detail['merchant_original'],confidence=detail['vendor_score'])
@@ -40,7 +66,7 @@ def _execute(root, source_path, confirmations, fingerprint):
     app=read_appfolio_ledger(VENDOR_LEDGER)
     assert not app['invalid_rows'],app['invalid_rows']
     # Decisiones confirmadas por el usuario: data/master/confirmed_amex_decisions.v2.json
-    applied=apply_decisions(confirmations,plan,app['invoices'],root,lookup_vendor_alias)
+    applied,skipped=apply_decisions(confirmations,plan,app['invoices'],root,lookup_vendor_alias,period=period)
     hints=tuple(confirmations.get('approved_business_plan_hints',[]))
     report=run_pipeline_simulation(root/'ledger.db',plan['records'],app['invoices']+app['other_accounts'],classes,root/'inbox',root/'processed',root/'failed',root/'exports',approved_business_plans=[d for d in plan['details'] if d['property_hint'] in hints])
     c=connect(root/'ledger.db')
@@ -49,12 +75,13 @@ def _execute(root, source_path, confirmations, fingerprint):
     report['input_fingerprint']=fingerprint
     report['merchant_identities']=identities
     report['applied_decisions']=applied
+    report['skipped_decisions']=skipped
     assert report['coverage_audit']['valid']
     assert report['inbox']['files_failed']==0
     states=dict(c.execute('SELECT id,eligibility_state FROM allocations'))
     for i,detail in enumerate(plan['details'],1):
      detail['eligibility_state']=states[i]
-    plan['matched_existing_summary']={'count':report['allocations_state']['MATCHED_EXISTING'],'amount_cents':report['totals_by_state']['MATCHED_EXISTING']}
+    plan['matched_existing_summary']={'count':report['allocations_state'].get('MATCHED_EXISTING',0),'amount_cents':report['totals_by_state'].get('MATCHED_EXISTING',0)}
     from scripts.output.unresolved_properties_report import build_unresolved_properties_report
     report['property_report']=build_unresolved_properties_report(plan,root/'unresolved_properties.html')
     (root/'business_plan.json').write_text(json.dumps(plan,indent=2,ensure_ascii=False),encoding='utf-8')
@@ -122,11 +149,12 @@ def run_approved_pipeline(state_dir=None, *, review_config=None):
     try:
         registry.execute('CREATE TABLE IF NOT EXISTS runs (fingerprint TEXT PRIMARY KEY, root TEXT NOT NULL, report TEXT)')
         initialize_registry(registry)
+        batch_registry.initialize(registry)
         registry.execute('BEGIN IMMEDIATE')
-        previous = registry.execute('SELECT fingerprint,root,report FROM runs').fetchone()
-        if previous and previous[0] != fingerprint:
-            raise ValueError('Los archivos cambiaron después de iniciar un lote. Requiere revisar el lote anterior antes de crear otra exportación; no borre el estado persistente.')
+        batch_registry.sync_legacy_runs(registry)
+        previous = registry.execute('SELECT fingerprint,root,report FROM runs WHERE fingerprint=?', (fingerprint,)).fetchone()
         if previous and previous[2]:
+            batch_registry.check_reuse(registry, fingerprint)
             report = json.loads(previous[2])
             report['reused_existing_batch'] = True
             report = advance_review(Path(previous[1]), report, review_config)
@@ -147,18 +175,31 @@ def run_approved_pipeline(state_dir=None, *, review_config=None):
             # A future resolution workflow supplies reconciled current provenance
             # here.  Until then all affected runs remain blocked above.
             raise ValueError('Recuperación preparada; falta aplicar resoluciones de procedencia aprobadas.')
+        statement_sha = hashlib.sha256(sources[0].read_bytes()).hexdigest()
+        period = _statement_period(sources[0])
+        batch_registry.check_new_statement(registry, fingerprint=fingerprint, statement_sha256=statement_sha, period=period)
+        history = batch_registry.exported_keys(registry, exclude_statement=statement_sha)
+        _precheck(sources[0], confirmations, history, period)
         root = state_dir/fingerprint
         initialize_simulation(root)
         # Persist the attempt before execution so an interrupted run cannot be duplicated.
         registry.execute('INSERT INTO runs VALUES (?,?,NULL)', (fingerprint,str(root)))
+        batch_registry.register_processing(registry, fingerprint=fingerprint, statement_path=sources[0],
+            decisions_path=decisions, input_files=[{'path':str(p), 'sha256':hashlib.sha256(p.read_bytes()).hexdigest()} for p in inputs],
+            period=period, root=root, state_dir=state_dir)
         registry.execute('COMMIT')
         registry.execute('BEGIN IMMEDIATE')
-        report = _execute(root, sources[0], confirmations, fingerprint)
+        report = _execute(root, sources[0], confirmations, fingerprint, history=history, period=period)
         report['execution_mode'] = 'approved_manual_amex'
         report['simulation'] = False
         report['input_files'] = [{'path':str(p), 'sha256':hashlib.sha256(p.read_bytes()).hexdigest()} for p in inputs]
+        report['statement_period'] = list(period)
+        batch_registry.record_completion(registry, fingerprint=fingerprint, statement_sha256=statement_sha, root=root, report=report)
+        archived = batch_registry.supersede_previous(registry, fingerprint=fingerprint, state_dir=state_dir)
+        report['superseded_batches'] = [m['fingerprint'] for m in archived]
         registry.execute('UPDATE runs SET report=? WHERE fingerprint=?', (json.dumps(report), fingerprint))
         registry.execute('COMMIT')
+        batch_registry.remove_temporaries(archived, state_dir)
         # A review configuration/delivery failure must not strand a completed
         # accounting run as an interrupted ingestion. Resume from this checkpoint.
         registry.execute('BEGIN IMMEDIATE')

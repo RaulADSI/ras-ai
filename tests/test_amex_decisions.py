@@ -85,8 +85,8 @@ def test_legacy_view_and_same_amount_guard(tmp_path):
 
 def test_apply_writes_inbox_and_new_vendor(root):
     data = load_decisions(_write(root, _doc([_link(), _classify()])))
-    applied = apply_decisions(data, _plan(), INVOICES, root, lambda m: None)
-    assert applied == ['d-link', 'd-cls']
+    applied, skipped = apply_decisions(data, _plan(), INVOICES, root, lambda m: None)
+    assert applied == ['d-link', 'd-cls'] and skipped == []
     link = list(csv.DictReader((root / 'inbox/link.csv').open(encoding='utf-8')))
     assert link[0]['allocation_id'] == '2' and json.loads(link[0]['corrected_fields_json']) == {'appfolio_invoice_id': 'INV-1'}
     cls = list(csv.DictReader((root / 'inbox/cls.csv').open(encoding='utf-8')))
@@ -130,3 +130,16 @@ def test_invoice_must_exist_exactly_once(root, invoices):
 def test_cents_format():
     from scripts.amex_decisions import _cents
     assert [_cents(v) for v in (18000, 5, -1, -43142)] == ['180.00', '0.05', '-0.01', '-431.42']
+
+
+def test_decision_outside_statement_period_is_skipped_not_blocking(root):
+    data = load_decisions(_write(root, _doc([_link(provenance_hash='c' * 64,
+                                                   match={'amount_cents': 17684, 'date': '2026-07-20'})])))
+    applied, skipped = apply_decisions(data, _plan(), INVOICES, root, lambda m: None, period=('2026-08-01', '2026-08-31'))
+    assert applied == [] and skipped == [{'decision_id': 'd-link', 'date': '2026-07-20', 'reason': 'NOT_IN_STATEMENT'}]
+
+
+def test_decision_inside_period_with_missing_transaction_still_blocks(root):
+    data = load_decisions(_write(root, _doc([_link(provenance_hash='c' * 64)])))
+    with pytest.raises(DecisionError, match='no está en el archivo actual'):
+        apply_decisions(data, _plan(), INVOICES, root, lambda m: None, period=('2026-08-01', '2026-08-31'))

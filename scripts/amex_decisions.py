@@ -95,12 +95,21 @@ def _cents(value):
     return f'{sign}{value // 100}.{value % 100:02d}'
 
 
-def apply_decisions(data, plan, invoices, root, lookup_vendor_alias):
-    """Escribe los CSV de inbox y new_vendors_required.csv. Devuelve los IDs aplicados."""
+def apply_decisions(data, plan, invoices, root, lookup_vendor_alias, period=None):
+    """Escribe los CSV de inbox y new_vendors_required.csv.
+
+    period=(inicio, fin) del statement: una decisión cuya fecha queda fuera no
+    pertenece a este statement; se omite y no bloquea. Dentro del período, una
+    decisión que no encuentra su transacción detiene el pipeline.
+    Devuelve (aplicadas, omitidas).
+    """
     root = Path(root)
-    new_vendor_rows, applied = [], []
+    new_vendor_rows, applied, skipped = [], [], []
     for d in data['decisions']:
         match = d['match']
+        if period and not (period[0] <= match['date'] <= period[1]):
+            skipped.append(dict(decision_id=d['decision_id'], date=match['date'], reason='NOT_IN_STATEMENT'))
+            continue
         found = [(i, det) for i, det in enumerate(plan['details'], 1)
                  if det['provenance_hash'] == d['provenance_hash']]
         if len(found) != 1:
@@ -140,4 +149,4 @@ def apply_decisions(data, plan, invoices, root, lookup_vendor_alias):
         writer = csv.DictWriter(f, fieldnames=NEW_VENDOR_FIELDS)
         writer.writeheader()
         writer.writerows(new_vendor_rows)
-    return applied
+    return applied, skipped
