@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="es">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Excepciones AMEX</title></head>
+<body>
+  <main>
+    <h1>Excepciones AMEX</h1>
+    <p id="status">Cargando casos autorizados…</p>
+    <form id="exception-form" hidden>
+      <div id="cases"></div>
+      <button id="submit" type="submit">Enviar evidencia</button>
+    </form>
+    <pre id="result" aria-live="polite"></pre>
+  </main>
+  <script>
+  (function () {
+    'use strict';
+    // HtmlService runs this page in a googleusercontent iframe.  The iframe's
+    // window.location does not retain the Web App query string, so read the
+    // outer URL through the Apps Script location bridge instead.
+    var workflowId = null;
+    var form = document.getElementById('exception-form');
+    var status = document.getElementById('status');
+    var cases = document.getElementById('cases');
+    var result = document.getElementById('result');
+    var submit = document.getElementById('submit');
+    function text(parent, tag, value) { var node = document.createElement(tag); node.textContent = value; parent.appendChild(node); return node; }
+    function loadReview(location) {
+      workflowId = location && location.parameter && location.parameter.workflow_id;
+      if (!/^[a-f0-9]{64}$/.test(workflowId || '')) {
+        status.textContent = 'El enlace de revisión no es válido.';
+        return;
+      }
+      google.script.run.withSuccessHandler(function (response) {
+      if (!response || !response.success || response.workflow_id !== workflowId || !Array.isArray(response.cases)) {
+        status.textContent = 'La revisión no está disponible.'; return;
+      }
+      response.cases.forEach(function (item, index) {
+        var section = document.createElement('section');
+        text(section, 'h2', 'Caso ' + (index + 1) + ': ' + item.exception_type);
+        text(section, 'p', 'Referencia verificable: ' + item.exception_id);
+        text(section, 'p', 'Transacción: ' + item.transaction_id);
+        var label = text(section, 'label', 'Documentación o aclaración');
+        label.htmlFor = 'note-' + index;
+        var input = document.createElement('textarea'); input.id = 'note-' + index; input.maxLength = 4000; input.rows = 4;
+        section.appendChild(input); cases.appendChild(section);
+      });
+      status.textContent = 'Los datos financieros y la decisión contable no se capturan en este formulario.';
+      form.hidden = false;
+      }).withFailureHandler(function () { status.textContent = 'No se pudo cargar la revisión.'; }).cargarExcepcionesG4(workflowId);
+    }
+    form.addEventListener('submit', function (event) {
+      event.preventDefault(); submit.disabled = true; result.textContent = '';
+      var selections = Array.prototype.map.call(cases.querySelectorAll('textarea'), function (input) { return {notes: input.value}; });
+      google.script.run.withSuccessHandler(function (response) {
+        submit.disabled = false;
+        result.textContent = response && response.success ?
+          'Receipt guardado: ' + response.submission_id + (response.duplicate ? ' (ya existía)' : '') :
+          'La recepción fue rechazada.';
+      }).withFailureHandler(function () { submit.disabled = false; result.textContent = 'Error de transporte; no reenvíes automáticamente.'; })
+        .procesarFormularioExcepcionesG4(workflowId, selections);
+    });
+    google.script.url.getLocation(loadReview);
+  }());
+  </script>
+</body>
+</html>

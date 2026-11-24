@@ -1,0 +1,35 @@
+<script>
+/* Transport only: keep the existing serializer, fields, markup and CSS. */
+function enviarFormularioAppsScript(formulario) {
+  return new Promise(function (resolve) {
+    try {
+      if (typeof google === 'undefined' || !google.script || !google.script.run) {
+        resolve({success: false, error_code: 'TRANSPORT_ERROR',
+          message: 'Abre el formulario desde la URL HTTPS de la Web App.', persistence_unknown: false});
+        return;
+      }
+      google.script.run
+        .withSuccessHandler(function (result) {
+          if (!result || typeof result.success !== 'boolean' ||
+              (result.success && (typeof result.submission_id !== 'string' || !result.submission_id ||
+                typeof result.file_name !== 'string' || !result.file_name)) ||
+              (!result.success && (typeof result.error_code !== 'string' || typeof result.message !== 'string'))) {
+            resolve({success: false, error_code: 'TRANSPORT_ERROR',
+              message: 'Respuesta no reconocida. Comprueba la recepción antes de reenviar.', persistence_unknown: true});
+            return;
+          }
+          resolve(result);
+        })
+        .withFailureHandler(function () {
+          // The server may have saved the file before the connection was lost.
+          resolve({success: false, error_code: 'TRANSPORT_ERROR',
+            message: 'No se pudo confirmar la recepción. Comprueba el envío antes de reenviar.', persistence_unknown: true});
+        })
+        .procesarFormulario(formulario);
+    } catch (error) {
+      resolve({success: false, error_code: 'TRANSPORT_ERROR',
+        message: 'No se pudo confirmar la recepción. Comprueba el envío antes de reenviar.', persistence_unknown: true});
+    }
+  });
+}
+</script>

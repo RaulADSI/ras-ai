@@ -1,0 +1,12 @@
+{
+  "fixture_type": "GROUPED_PURCHASE_CANDIDATE_CAPABILITY",
+  "approved_membership": {"vendor": "Fixture Supplies", "property": "P-100", "statement_sha256": "fixture-statement", "mapping_sha256": "fixture-mapping"},
+  "cases": [
+    {"id":"unique_group","amex_transactions":[{"id":"a30","amount_cents":3000},{"id":"a70","amount_cents":7000}],"appfolio_invoice":{"id":"invoice-100","amount_cents":10000,"source_lines":[1001]},"expected":{"status":"MATCHED_CANDIDATE","candidates":[["a30","a70"]]}},
+    {"id":"ambiguous_group","amex_transactions":[{"id":"a30","amount_cents":3000},{"id":"a70a","amount_cents":7000},{"id":"a70b","amount_cents":7000}],"appfolio_invoice":{"id":"invoice-100","amount_cents":10000,"source_lines":[1001]},"expected":{"status":"REVIEW_REQUIRED","reason":"MULTIPLE_EXACT_TRANSACTION_CANDIDATES","candidates":[["a30","a70a"],["a30","a70b"]]}},
+    {"id":"individual_vs_group","amex_transactions":[{"id":"a100","amount_cents":10000},{"id":"a30","amount_cents":3000},{"id":"a70","amount_cents":7000}],"appfolio_invoice":{"id":"invoice-100","amount_cents":10000,"source_lines":[1001]},"expected":{"status":"REVIEW_REQUIRED","reason":"MULTIPLE_EXACT_TRANSACTION_CANDIDATES","candidates":[["a100"],["a30","a70"]]}},
+    {"id":"reserved_invoice","amex_transactions":[{"id":"a30","amount_cents":3000},{"id":"a70","amount_cents":7000}],"appfolio_invoice":{"id":"invoice-100","amount_cents":10000,"source_lines":[1001]},"existing_reservations":[{"transaction_id":"confirmed","invoice_id":"invoice-100","source_lines":[9999]}],"expected":{"status":"REVIEW_REQUIRED","reason":"RESERVED_INVOICE_CONFLICT","candidates":[["a30","a70"]]}},
+    {"id":"reserved_line","amex_transactions":[{"id":"a30","amount_cents":3000},{"id":"a70","amount_cents":7000}],"appfolio_invoice":{"id":"invoice-200","amount_cents":10000,"source_lines":[1001]},"existing_reservations":[{"transaction_id":"confirmed","invoice_id":"invoice-other","source_lines":[1001]}],"expected":{"status":"REVIEW_REQUIRED","reason":"RESERVED_SOURCE_LINE_CONFLICT","candidates":[["a30","a70"]]}}
+  ],
+  "contract":"Statement, vendor and resolved property define the search population. Invoice membership requires separate evidence."
+}

@@ -1,0 +1,27 @@
+{
+  "secret": "shared-hmac-test-secret-32-bytes!",
+  "receipt": {
+    "schema_version": 1,
+    "submission_id": "11111111-2222-3333-4444-555555555555",
+    "received_at": "2026-10-09T12:34:56.789Z",
+    "payload": {
+      "report_type": "incremental_property_assignment_response",
+      "authorization": {
+        "envelope_version": 1,
+        "request_id": "743c35cb06024d088e6d12a6c84de580",
+        "manifest_sha256": "4be91eb70dbe159d360b3dbf36df99296090f3074b381f8b1d415a4c3aa86407",
+        "hmac_sha256": "df1910166ba6b896e80626a159406e4f66b326c7456359c7fb1d6dc823639ca3"
+      },
+      "responses": [
+        {
+          "provenance_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "source_row": 188,
+          "amount_cents": 1102,
+          "property": "Revisión ágil — unidad ñ",
+          "notes": "Línea uno\nLínea dos ☕"
+        }
+      ]
+    }
+  },
+  "canonical_utf8_base64": "aW5jcmVtZW50YWwtcmVjZWlwdC12MQplbnZlbG9wZV92ZXJzaW9uOjEKc2NoZW1hX3ZlcnNpb246MQpzdWJtaXNzaW9uX2lkOjM2OjExMTExMTExLTIyMjItMzMzMy00NDQ0LTU1NTU1NTU1NTU1NQpyZWNlaXZlZF9hdDoyNDoyMDI2LTEwLTA5VDEyOjM0OjU2Ljc4OVoKcmVwb3J0X3R5cGU6NDA6aW5jcmVtZW50YWxfcHJvcGVydHlfYXNzaWdubWVudF9yZXNwb25zZQpyZXF1ZXN0X2lkOjMyOjc0M2MzNWNiMDYwMjRkMDg4ZTZkMTJhNmM4NGRlNTgwCm1hbmlmZXN0X3NoYTI1Njo2NDo0YmU5MWViNzBkYmUxNTlkMzYwYjNkYmYzNmRmOTkyOTYwOTBmMzA3NGIzODFmOGIxZDQxNWE0YzNhYTg2NDA3CnJlc3BvbnNlX2NvdW50OjEKcmVzcG9uc2VfaW5kZXg6MApwcm92ZW5hbmNlX2hhc2g6NjQ6YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYQpzb3VyY2Vfcm93OjE4OAphbW91bnRfY2VudHM6MTEwMgpwcm9wZXJ0eToyOTpSZXZpc2nDs24gw6FnaWwg4oCUIHVuaWRhZCDDsQpub3RlczoyNTpMw61uZWEgdW5vCkzDrW5lYSBkb3Mg4piVCg=="
+}

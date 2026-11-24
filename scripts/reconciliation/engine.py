@@ -28,7 +28,7 @@ class ReconciliationEngine:
         self.min_score = min_score
         self.allow_fuzzy = allow_fuzzy
 
-    def run(self, invoices, classifications):
+    def run(self, invoices, classifications, *, allocation_ids=None):
         invoices = [dict(i) for i in invoices]
         ids = set()
         # Validar todo el libro antes de modificar cualquier fracción.
@@ -81,6 +81,10 @@ class ReconciliationEngine:
         fields = ('property_code','vendor_name','gl_account','cash_account','description')
         for allocation, classification, reason, candidates in plans:
             allocation_id = allocation['id']
+            # Compute invoice claims across all pending events, but only mutate
+            # the explicitly requested allocations during client reprocessing.
+            if allocation_ids is not None and allocation_id not in allocation_ids:
+                continue
             if reason is None and candidates:
                 if any(c[0].get('review_only', False) for c in candidates):
                     reason = 'POSSIBLE_OTHER_ACCOUNT_MATCH'

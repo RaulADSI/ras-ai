@@ -1,7 +1,12 @@
 import csv
 import hashlib
 import pytest
-from scripts.ingestion.amex_ledger_adapter import read_annotated_amex_csv, ANNOTATED_HEADER
+from scripts.ingestion.amex_ledger_adapter import (
+    AMEX_CURRENCY,
+    ANNOTATED_HEADER,
+    read_amex_activity_csv,
+    read_annotated_amex_csv,
+)
 from scripts.persistence.ledger import Ledger
 
 
@@ -54,3 +59,34 @@ def test_currency_format(tmp_path,amount,valid):
 def test_wrong_schema_rejected(tmp_path):
     path=source(tmp_path,[row()],header=['Date','Amount'])
     with pytest.raises(ValueError): read_annotated_amex_csv(path,account_ref='AMEX',currency='USD')
+
+
+def test_amex_currency_policy_is_fixed_to_usd(tmp_path):
+    path = source(tmp_path, [row()])
+    assert read_annotated_amex_csv(path, account_ref='AMEX')['audit']['currency'] == AMEX_CURRENCY
+    with pytest.raises(ValueError, match='requires USD'):
+        read_annotated_amex_csv(path, account_ref='AMEX', currency='EUR')
+
+
+def test_activity_export_preserves_subtotals_as_non_transaction_annotations(tmp_path):
+    path = tmp_path / 'activity.csv'
+    path.write_text(
+        '09/14/2026,THE HOME DEPOT,ARMANDO ARMAS,-21062,-431.42,,,,HTR,\n'
+        ',,,,3515.91,,,,,\n'
+        '\n'
+        '09/09/2026,UPWORK,CORY S REITER,-28000,291.38,HTR,Advertising,,Advertising,734.17,\n',
+        encoding='utf-8', newline='',
+    )
+    result = read_amex_activity_csv(path)
+    assert [record['currency'] for record in result['records']] == ['USD', 'USD']
+    assert [record['row_number'] for record in result['records']] == [1, 4]
+    assert result['audit']['accepted_total_cents'] == -14004
+    assert result['audit']['non_transaction_total_cents'] == 351591
+    assert result['audit']['blank_rows'] == 1
+    assert result['annotations'] == [dict(
+        file_name='activity.csv', file_hash=result['audit']['file_hash'], sheet_name='CSV', row_number=2,
+        raw_fields=['', '', '', '', '3515.91', '', '', '', '', ''],
+        reason='NON_TRANSACTION_SUMMARY_ROW', amount_cents=351591,
+    )]
+    with pytest.raises(ValueError, match='requires USD'):
+        read_amex_activity_csv(path, currency='EUR')

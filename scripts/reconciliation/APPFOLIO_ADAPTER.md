@@ -2,7 +2,8 @@
 
 read_appfolio_ledger conserva el CSV original y devuelve invoices (cuenta Amex),
 other_accounts (solo revisión), invalid_rows y audit. Se normalizan mayúsculas y
-espacios de Bank Account. Se reconstruyen facturas por cuenta, proveedor, Reference,
+espacios de `Bank Account` o, cuando el export no la incluye, de `Cash Account`.
+El audit conserva la columna exacta utilizada. Se reconstruyen facturas por cuenta, proveedor, Reference,
 fecha y moneda. Se usa Paid + Unpaid como importe original, con signo; comprobar esta
 interpretación cuando cambie el tipo de reporte. USD es una suposición explícita del
 llamador cuando no hay columna moneda. Las filas sin fecha ni proveedor se consideran

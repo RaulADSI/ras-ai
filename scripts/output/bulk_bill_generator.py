@@ -41,11 +41,29 @@ def publish_reserved_batch(ledger, batch_id, output_dir):
                 os.fsync(stream.fileno())
             if temporary.read_bytes() != content:
                 raise ValueError('Escritura incompleta del CSV')
-            # Publicación atómica sin sobrescribir un archivo existente.
+            # Publicación sin sobrescribir un archivo existente.  ``link`` is
+            # atomic on the platforms where it is available, but Windows may
+            # reject hard links in folders managed by sync/sandbox providers.
+            # The exclusive-create fallback preserves the important invariant:
+            # a concurrent publisher can never replace an already published
+            # batch.  The snapshot is immutable and is checked below by
+            # ``mark_exported``.
             try:
                 os.link(temporary, destination)
             except FileExistsError:
                 pass
+            except PermissionError:
+                try:
+                    descriptor = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+                except FileExistsError:
+                    pass
+                else:
+                    with os.fdopen(descriptor, 'wb') as stream:
+                        stream.write(content)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+            if destination.read_bytes() != content:
+                raise ValueError('El CSV publicado no coincide con su instantánea')
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)

@@ -54,3 +54,15 @@ def test_paid_invoice_matches_payment_date_not_bill_date(tmp_path,temp_db_conn):
     result=ReconciliationEngine(ledger).run(data['invoices'],{1:classification(vendor_name='Waste Connections of Florida')})
     assert result=={1:'MATCHED_EXISTING'}
     assert ledger.reserve_batch()==(None,())
+
+
+def test_cash_account_layout_is_explicitly_supported(tmp_path):
+    path = tmp_path / 'cash-account.csv'
+    fields = ['Reference','Bill Date','Payee Name','Paid','Unpaid','Cash Account','Property']
+    with path.open('w', newline='') as stream:
+        writer = csv.writer(stream)
+        writer.writerow(fields)
+        writer.writerow(['R-1','09/14/2026','Vendor','10.00','0.00','Amex','P1'])
+    data = read_appfolio_ledger(path)
+    assert data['audit']['account_source_column'] == 'Cash Account'
+    assert data['invoices'][0]['bank_account'] == 'Amex'

@@ -178,8 +178,17 @@ class Ledger:
         return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(',', ':'),
                                         ensure_ascii=False, allow_nan=False).encode('utf-8')).hexdigest()
 
-    def reserve_batch(self):
+    def reserve_batch(self, allocation_ids=None):
         with self._atomic():
+            parameters = []
+            selection = ''
+            if allocation_ids is not None:
+                if not isinstance(allocation_ids, (list, tuple)) or not allocation_ids or any(type(value) is not int for value in allocation_ids):
+                    raise ValueError('Explicit batch allocation IDs required')
+                if len(set(allocation_ids)) != len(allocation_ids):
+                    raise ValueError('Duplicate explicit batch allocation ID')
+                selection = ' AND a.id IN (' + ','.join('?' for _ in allocation_ids) + ')'
+                parameters.extend(allocation_ids)
             rows = self.conn.execute('''
                 SELECT a.id,t.bank_id,a.amount_cents,t.currency,t.original_date,
                        a.property_code,a.vendor_name,a.gl_account,a.cash_account,a.description
@@ -187,8 +196,9 @@ class Ledger:
                 WHERE a.eligibility_state='READY_TO_IMPORT'
                 AND NOT EXISTS (SELECT 1 FROM export_items e WHERE e.allocation_id=a.id
                   AND e.delivery_state IN ('RESERVED','EXPORTED','IMPORTED','IMPORT_FAILED_REVIEW'))
-                ORDER BY a.id
-            ''').fetchall()
+            ''' + selection + ' ORDER BY a.id', parameters).fetchall()
+            if allocation_ids is not None and [row[0] for row in rows] != sorted(allocation_ids):
+                raise ValueError('Explicit batch allocations are not all eligible')
             if not rows:
                 return None, ()
             snapshot = tuple(ExportSnapshotItem(*row) for row in rows)

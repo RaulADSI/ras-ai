@@ -3,6 +3,7 @@ import csv
 import io
 import json
 import uuid
+import os
 from pathlib import Path
 
 
@@ -74,7 +75,26 @@ def process_inbox(ledger, inbox_dir: Path, processed_dir: Path, failed_dir: Path
             if content is None or path.read_bytes() != content or path.is_symlink():
                 raise ValueError('Archivo no disponible o modificado durante el procesamiento')
             destination = target_dir / f'{path.stem}_{uuid.uuid4().hex}.csv'
-            path.rename(destination)
+            try:
+                path.rename(destination)
+            except PermissionError:
+                # Some Windows sync/sandbox folders deny a cross-directory
+                # rename even though both files are on the same volume.  Keep
+                # the archival contract without weakening it to overwrite:
+                # create the destination exclusively, durably copy the bytes,
+                # verify them, and only then remove the inbox source.
+                descriptor = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+                try:
+                    with os.fdopen(descriptor, 'wb') as stream:
+                        stream.write(content)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    if destination.read_bytes() != content:
+                        raise ValueError('Archivo archivado incompleto')
+                    path.unlink()
+                except Exception:
+                    destination.unlink(missing_ok=True)
+                    raise
             if target_dir == processed:
                 summary['files_processed'] += 1
         except Exception as exc:

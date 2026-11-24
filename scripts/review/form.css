@@ -1,0 +1,9 @@
+:root { font-family: system-ui, sans-serif; color: #163047; background: #f3f6f8; }
+body { margin: 0; } main { max-width: 1200px; margin: 2rem auto; padding: 1.5rem; background: white; border-radius: .75rem; }
+h1 { margin-top: 0; } p { line-height: 1.6; } .table-wrap { overflow-x: auto; margin: 1.5rem 0; }
+table { width: 100%; border-collapse: collapse; } th, td { text-align: left; vertical-align: top; padding: .8rem; border-bottom: 1px solid #d6e0e7; }
+th { background: #eaf0f4; } small { display: block; margin-top: .5rem; } label { display: block; margin: .5rem 0; }
+input, select, textarea { display: block; box-sizing: border-box; padding: .5rem; max-width: 100%; font: inherit; border: 1px solid #718596; border-radius: .25rem; }
+textarea, select { width: 100%; min-width: 12rem; } textarea { min-height: 4rem; } button { padding: .65rem 1rem; margin: .3rem 0; border: 0; border-radius: .25rem; background: #174f73; color: white; cursor: pointer; }
+button:disabled { opacity: .6; cursor: default; } :focus-visible { outline: 3px solid #dd8d18; outline-offset: 2px; } .part { border-left: 3px solid #b7d5e4; padding-left: .6rem; } [hidden] { display: none !important; }
+@media(max-width: 700px) { main { margin: 0; padding: 1rem; } th, td { padding: .5rem; } }
