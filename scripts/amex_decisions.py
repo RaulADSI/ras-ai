@@ -95,6 +95,12 @@ def _cents(value):
     return f'{sign}{value // 100}.{value % 100:02d}'
 
 
+def appfolio_conflict(detail, invoices, property_code):
+    """Factura Amex existente con el mismo importe, fecha y propiedad, sea cual sea el proveedor."""
+    return [i for i in invoices if i['amount_cents'] == detail['amount_cents']
+            and (i.get('bill_date') or i['date']) == detail['date'] and property_code in i['properties']]
+
+
 def apply_decisions(data, plan, invoices, root, lookup_vendor_alias, period=None):
     """Escribe los CSV de inbox y new_vendors_required.csv.
 
@@ -129,6 +135,13 @@ def apply_decisions(data, plan, invoices, root, lookup_vendor_alias, period=None
             corrected = {'appfolio_invoice_id': cand[0]['invoice_id']}
         else:
             corr = d['correction']
+            conflict = appfolio_conflict(detail, invoices, detail['property_resolved'])
+            if conflict:
+                # Una decisión de importar no se aplica si AppFolio ya muestra ese gasto: quedaría duplicado.
+                skipped.append(dict(decision_id=d['decision_id'], date=match['date'], reason='CONFLICTS_WITH_APPFOLIO',
+                                    evidence=[dict(vendor=i['vendor_name'], reference=i['reference'], bill_date=i.get('bill_date') or i['date'],
+                                                   amount_cents=i['amount_cents'], source_lines=i['source_lines']) for i in conflict]))
+                continue
             corrected = dict(property_code=detail['property_resolved'], vendor_name=corr['vendor_name'],
                              gl_account=corr['gl_account'], cash_account=detail['cash_account'],
                              description=detail['merchant_original'])

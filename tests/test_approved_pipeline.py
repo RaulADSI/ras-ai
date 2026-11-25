@@ -83,15 +83,14 @@ def test_resending_archived_statement_does_not_regenerate(tmp_path, monkeypatch)
     assert len(calls) == 2
 
 
-def test_batch_with_pendings_is_kept_and_blocks_only_overlapping_statements(tmp_path, monkeypatch):
+def test_batch_with_pendings_is_kept_when_new_statement_arrives(tmp_path, monkeypatch):
     raw, periods = _setup(tmp_path, monkeypatch)
-    monkeypatch.setattr(pipeline, '_execute', lambda *a, **k: {
-        'export': {'batches': []}, 'totals_by_state': {'REVIEW_REQUIRED': 501840}, 'allocations_state': {'REVIEW_REQUIRED': 33}})
+    def pending_execute(root, *a, **k):
+        (root/'business_plan.json').write_text(json.dumps({'details': []}))
+        return {'export': {'batches': []}, 'totals_by_state': {'REVIEW_REQUIRED': 501840}, 'allocations_state': {'REVIEW_REQUIRED': 33}}
+    monkeypatch.setattr(pipeline, '_execute', pending_execute)
     pipeline.run_approved_pipeline(tmp_path/'state')
     pending_root = next(p for p in (tmp_path/'state').iterdir() if p.is_dir() and p.name != 'history')
-    (raw/'amex.csv').write_text('overlapping re-export'); periods['value'] = ('2026-08-15', '2026-09-14')
-    with pytest.raises(ValueError, match='superpone con un lote con pendientes'):
-        pipeline.run_approved_pipeline(tmp_path/'state')
     (raw/'amex.csv').write_text('september'); periods['value'] = ('2026-09-01', '2026-09-30')
     monkeypatch.setattr(pipeline, '_execute', lambda *a, **k: {'export': {'batches': []}})
     pipeline.run_approved_pipeline(tmp_path/'state')

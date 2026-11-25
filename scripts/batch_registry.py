@@ -50,6 +50,13 @@ CREATE TABLE IF NOT EXISTS exported_lines (
     PRIMARY KEY (fingerprint, batch_id, allocation_id)
 );
 CREATE INDEX IF NOT EXISTS exported_lines_key ON exported_lines(content_key);
+CREATE TABLE IF NOT EXISTS matched_documents (
+    fingerprint TEXT NOT NULL,
+    document_key TEXT NOT NULL,
+    provenance_hash TEXT NOT NULL,
+    recorded_at TEXT NOT NULL,
+    PRIMARY KEY (fingerprint, document_key, provenance_hash)
+);
 """
 
 
@@ -69,11 +76,15 @@ def initialize(conn):
     conn.executescript(SCHEMA)
 
 
+def _base_key(d, account_ref='AMEX'):
+    return (account_ref, d['date'], d['amount_cents'], ' '.join(d['merchant_original'].split()).upper())
+
+
 def content_keys(details, account_ref='AMEX'):
     """Clave estable por transacción: no depende de los bytes del archivo."""
     seen, keys = {}, {}
     for d in details:
-        base = (account_ref, d['date'], d['amount_cents'], ' '.join(d['merchant_original'].split()).upper())
+        base = _base_key(d, account_ref)
         n = seen.get(base, 0) + 1
         seen[base] = n
         payload = json.dumps([*base, n], ensure_ascii=False, separators=(',', ':'))
@@ -110,7 +121,7 @@ def sync_legacy_runs(conn):
             name = Path(files[0]['path']).name if files else None
             pending = rep.get('totals_by_state', {}).get('REVIEW_REQUIRED', 0) or 0
             count = rep.get('allocations_state', {}).get('REVIEW_REQUIRED', 0) or 0
-            status = 'PENDING' if pending else 'ACTIVE'
+            status = 'PENDING' if (pending or count) else 'ACTIVE'
             start = end = None
             plan_file = Path(root) / 'business_plan.json'
             if plan_file.exists():
@@ -150,13 +161,67 @@ def check_new_statement(conn, *, fingerprint, statement_sha256, period):
                                  (fingerprint,)):
         if _ledger_has_exports(root):
             raise BatchBlocked(f'Hay una ejecución interrumpida con exportaciones (lote {fp[:12]}); requiere recuperación antes de un statement nuevo.')
-    start, end = period
-    for fp, ps, pe, name in conn.execute(
-            "SELECT fingerprint,period_start,period_end,statement_name FROM statement_batches WHERE status='PENDING' AND fingerprint<>?",
-            (fingerprint,)):
-        if ps is None or pe is None or not (end < ps or start > pe):
-            raise BatchBlocked(f'El statement nuevo ({start} a {end}) se superpone con un lote con pendientes '
-                               f'({name or fp[:12]}, {ps or "?"} a {pe or "?"}). Resuelva ese lote primero.')
+
+
+def pending_transactions(conn, exclude_fingerprint):
+    """Movimientos de los lotes PENDING (carpeta intacta), agrupados por identidad de contenido."""
+    groups = {}
+    for fp, root, name in conn.execute("SELECT fingerprint, root, statement_name FROM statement_batches WHERE status='PENDING' AND fingerprint<>?",
+                                       (exclude_fingerprint,)):
+        plan_file = Path(root) / 'business_plan.json'
+        if not plan_file.exists():
+            raise BatchBlocked(f'El lote con pendientes {name or fp[:12]} no tiene business_plan.json; no se puede comparar por contenido.')
+        for d in json.loads(plan_file.read_text(encoding='utf-8')).get('details', []):
+            groups.setdefault(_base_key(d), []).append(dict(fingerprint=fp, statement_name=name, row_number=d['row_number']))
+    return groups
+
+
+def separate_shared(plan, contexts, pending):
+    """Separa del lote nuevo los movimientos que ya están en un lote con pendientes.
+
+    Misma identidad de contenido y misma cantidad en ambos lotes: movimiento
+    repetido (SHARED_WITH_PENDING_BATCH). Cantidades distintas: no se puede
+    saber cuál es cuál (AMBIGUOUS_SHARED_WITH_PENDING_BATCH). En ambos casos las
+    partidas quedan identificadas como excluidas del lote nuevo, sin perder el
+    control de importes; el lote pendiente no se toca. No cambia matching ni asignaciones.
+    """
+    if not pending:
+        return []
+    new_groups = {}
+    for d in plan['details']:
+        new_groups.setdefault(_base_key(d), []).append(d)
+    affected = []
+    for base, items in new_groups.items():
+        if base not in pending:
+            continue
+        reason = 'SHARED_WITH_PENDING_BATCH' if len(items) == len(pending[base]) else 'AMBIGUOUS_SHARED_WITH_PENDING_BATCH'
+        for d in items:
+            affected.append(dict(provenance_hash=d['provenance_hash'], row_number=d['row_number'], date=d['date'],
+                                 amount_cents=d['amount_cents'], merchant=d['merchant_original'], reason=reason,
+                                 new_count=len(items), pending_count=len(pending[base]), pending=pending[base]))
+    if not affected:
+        return []
+    moved = {a['provenance_hash']: a for a in affected}
+    records = {r['provenance_hash']: r for r in plan['records']}
+    for a in affected:
+        plan['excluded'].append(dict(record=records[a['provenance_hash']], context=contexts[a['provenance_hash']],
+                                     amount_cents=a['amount_cents'], reason=a['reason'],
+                                     pending_batches=sorted({p['fingerprint'] for p in a['pending']})))
+    plan['details'] = [d for d in plan['details'] if d['provenance_hash'] not in moved]
+    plan['records'] = [r for r in plan['records'] if r['provenance_hash'] not in moved]
+    summary = plan['summary']
+    summary['included_rows'] = len(plan['records'])
+    summary['excluded_rows'] = len(plan['excluded'])
+    summary['included_total_cents'] = sum(d['amount_cents'] for d in plan['details'])
+    summary['excluded_total_cents'] = sum(x['amount_cents'] for x in plan['excluded'])
+    summary['control_valid'] = summary['source_total_cents'] == summary['included_total_cents'] + summary['excluded_total_cents']
+    summary['proposed_allocation_rows'] = sum(len(d['fractions']) for d in plan['details'])
+    summary['transactions_with_proration'] = sum(len(d['fractions']) > 1 for d in plan['details'])
+    summary['transactions_with_flags'] = sum(bool(d['flags']) for d in plan['details'])
+    plan['netting'] = [n for n in plan['netting'] if not set(n['provenance_hashes']) & set(moved)]
+    summary['netting_groups'] = len(plan['netting'])
+    summary['shared_with_pending_rows'] = len(affected)
+    return affected
 
 
 def exported_keys(conn, exclude_statement=None):
@@ -295,11 +360,42 @@ def record_completion(conn, *, fingerprint, statement_sha256, root, report):
         conn.execute("""INSERT OR REPLACE INTO exported_lines VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
                      (fingerprint, batch_id, allocation_id, keys[provenance], statement_sha256, provenance,
                       d['date'], amounts[allocation_id], d['merchant_original'], state, reference, now))
+    record_matched_documents(conn, fingerprint, root)
     pending = report.get('totals_by_state', {}).get('REVIEW_REQUIRED', 0) or 0
     count = report.get('allocations_state', {}).get('REVIEW_REQUIRED', 0) or 0
+    # Un lote con partidas en revisión sigue pendiente aunque su importe neto sea cero (p. ej. compra y crédito).
     conn.execute('UPDATE statement_batches SET status=?, pending_count=?, pending_cents=? WHERE fingerprint=?',
-                 ('PENDING' if pending else 'ACTIVE', count, pending, fingerprint))
+                 ('PENDING' if count else 'ACTIVE', count, pending, fingerprint))
     return len(rows)
+
+
+def record_matched_documents(conn, fingerprint, root):
+    """Registra por contenido las facturas de AppFolio que este lote ya vinculó."""
+    from scripts.reconciliation.statement_matcher import document_key
+    db = Path(root) / 'ledger.db'
+    if not db.exists():
+        return 0
+    ledger = sqlite3.connect(f'file:{db}?mode=ro', uri=True)
+    try:
+        if ledger.execute("SELECT 1 FROM sqlite_master WHERE name='invoice_matches'").fetchone() is None:
+            return 0
+        rows = ledger.execute('''SELECT m.match_details_json, t.provenance_hash FROM invoice_matches m
+            JOIN allocations a ON a.id=m.allocation_id JOIN transactions t ON t.id=a.transaction_id''').fetchall()
+    finally:
+        ledger.close()
+    now, n = _now(), 0
+    for details, provenance in rows:
+        m = json.loads(details)
+        if 'bill_date' not in m or 'vendor_original' not in m:
+            continue
+        key = document_key(m['vendor_original'], m.get('reference'), m['bill_date'], m.get('document_amount_cents', m.get('amount_cents')))
+        conn.execute('INSERT OR IGNORE INTO matched_documents VALUES (?,?,?,?)', (fingerprint, key, provenance, now))
+        n += 1
+    return n
+
+
+def documents_matched_elsewhere(conn, fingerprint):
+    return {r[0] for r in conn.execute('SELECT DISTINCT document_key FROM matched_documents WHERE fingerprint<>?', (fingerprint,))}
 
 
 def guard_duplicates(plan, history):

@@ -26,7 +26,7 @@ def _statement_period(source_path):
     return batch_registry.statement_period(raw['records'])
 
 
-def _precheck(source_path, confirmations, history, period):
+def _precheck(source_path, confirmations, history, period, pending=None, ledger_path=None):
     """Validaciones deterministas antes de registrar un intento.
 
     Un bloqueo aquí no deja una ejecución interrumpida que requiera recuperación.
@@ -36,20 +36,22 @@ def _precheck(source_path, confirmations, history, period):
     from scripts.rules_manager import RulesManager
     raw=read_annotated_amex_csv(source_path,account_ref='AMEX',currency='USD')
     plan=apply_legacy_business_rules(raw,RulesManager())
+    batch_registry.separate_shared(plan,{c['provenance_hash']:c for c in raw['contexts']},pending)
     if history:
         batch_registry.guard_duplicates(plan,history)
-    app=read_appfolio_ledger(VENDOR_LEDGER)
+    app=read_appfolio_ledger(ledger_path or VENDOR_LEDGER)
     with tempfile.TemporaryDirectory() as scratch:
         (Path(scratch)/'inbox').mkdir()
         apply_decisions(confirmations,plan,app['invoices'],scratch,lookup_vendor_alias,period=period)
 
 
-def _execute(root, source_path, confirmations, fingerprint, *, history=None, period=None):
+def _execute(root, source_path, confirmations, fingerprint, *, history=None, period=None, pending=None, matched_elsewhere=(), ledger_path=None):
     from scripts.ingestion.legacy_business_adapter import apply_legacy_business_rules
     from scripts.rules_manager import RulesManager
     raw=read_annotated_amex_csv(source_path,account_ref='AMEX',currency='USD')
     assert raw['records'] and not raw['exceptions'], raw['audit']
     plan=apply_legacy_business_rules(raw,RulesManager())
+    shared=batch_registry.separate_shared(plan,{c['provenance_hash']:c for c in raw['contexts']},pending)
     assert plan['records']
     if history:
         batch_registry.guard_duplicates(plan,history)
@@ -63,12 +65,24 @@ def _execute(root, source_path, confirmations, fingerprint, *, history=None, per
       rule['merchant_raw']=alias.merchant_raw
       identities[i]=dict(merchant_raw=alias.merchant_raw,merchant_variant=alias.merchant_variant,location=alias.location)
      classes[i]=rule
-    app=read_appfolio_ledger(VENDOR_LEDGER)
+    app=read_appfolio_ledger(ledger_path or VENDOR_LEDGER)
     assert not app['invalid_rows'],app['invalid_rows']
     # Decisiones confirmadas por el usuario: data/master/confirmed_amex_decisions.v2.json
     applied,skipped=apply_decisions(confirmations,plan,app['invoices'],root,lookup_vendor_alias,period=period)
     hints=tuple(confirmations.get('approved_business_plan_hints',[]))
-    report=run_pipeline_simulation(root/'ledger.db',plan['records'],app['invoices']+app['other_accounts'],classes,root/'inbox',root/'processed',root/'failed',root/'exports',approved_business_plans=[d for d in plan['details'] if d['property_hint'] in hints])
+    if period is None:
+        period=batch_registry.statement_period(raw['records'])
+    # Las decisiones humanas aplicadas prevalecen: sus transacciones y facturas no pasan por el matcher.
+    decided=[x for x in confirmations['decisions'] if x['decision_id'] in applied]
+    exclude_provenance={x['provenance_hash'] for x in decided}
+    exclude_lines=set()
+    for x in decided:
+        if x['action']=='LINK_INVOICE':
+            for inv in app['invoices']:
+                if inv['reference']==x['invoice']['reference'] and inv['amount_cents']==x['invoice']['amount_cents']:
+                    exclude_lines.update(inv['source_lines'])
+    report=run_pipeline_simulation(root/'ledger.db',plan['records'],app['invoices']+app['other_accounts'],classes,root/'inbox',root/'processed',root/'failed',root/'exports',approved_business_plans=[d for d in plan['details'] if d['property_hint'] in hints],
+        statement_details=plan['details'],appfolio=app,statement_period=period,exclude_provenance=exclude_provenance,exclude_lines=exclude_lines,exclude_documents=matched_elsewhere,require_confirmed_match=True)
     c=connect(root/'ledger.db')
     report['totals_by_state']={state:amount for state,amount in c.execute('SELECT eligibility_state,SUM(amount_cents) FROM allocations GROUP BY eligibility_state')}
     report['matches']=[json.loads(r[0]) for r in c.execute('SELECT match_details_json FROM invoice_matches')]
@@ -76,6 +90,7 @@ def _execute(root, source_path, confirmations, fingerprint, *, history=None, per
     report['merchant_identities']=identities
     report['applied_decisions']=applied
     report['skipped_decisions']=skipped
+    report['shared_with_pending_batch']=shared
     assert report['coverage_audit']['valid']
     assert report['inbox']['files_failed']==0
     states=dict(c.execute('SELECT id,eligibility_state FROM allocations'))
@@ -86,6 +101,8 @@ def _execute(root, source_path, confirmations, fingerprint, *, history=None, per
     report['property_report']=build_unresolved_properties_report(plan,root/'unresolved_properties.html')
     (root/'business_plan.json').write_text(json.dumps(plan,indent=2,ensure_ascii=False),encoding='utf-8')
     c.close()
+    from scripts.output.reconciliation_report import build_reconciliation_report
+    report['reconciliation_report']=build_reconciliation_report(plan,raw['contexts'],report,root/'ledger.db',source_path,root/'conciliacion_amex.xlsx',ledger_path=ledger_path or VENDOR_LEDGER,period=period)
     return report
 
 
@@ -113,6 +130,10 @@ def _publish(report, root):
         bulk_files.append(dict(batch_id=batch['batch_id'], path=str(destination.resolve())))
     outputs['bulk_files'] = bulk_files
     reports = [('new_vendors_required.csv', AUDIT_DIR/'new_vendors_required.csv')]
+    if (root/'conciliacion_amex.xlsx').exists():
+        period = report.get('statement_period') or []
+        suffix = '_'.join(period) if period else 'sin_periodo'
+        reports.append(('conciliacion_amex.xlsx', AUDIT_DIR/f'conciliacion_amex_{suffix}.xlsx'))
     if not report.get('client_review'):
         reports.append(('unresolved_properties.html', AUDIT_DIR/'propiedades_sin_resolver_amex.html'))
     for name, destination in reports:
@@ -127,15 +148,37 @@ def _publish(report, root):
     return report
 
 
-def run_approved_pipeline(state_dir=None, *, review_config=None):
+def select_statement(statement_path=None):
+    """Statement a procesar: el indicado, RENTIFY_STATEMENT, o el único CSV de la carpeta de entrada."""
+    chosen = statement_path or os.environ.get('RENTIFY_STATEMENT')
+    if chosen:
+        path = Path(chosen).expanduser().resolve()
+        if not path.is_file() or path.suffix.lower() != '.csv':
+            raise ValueError(f'Statement no encontrado o no es CSV: {path}')
+        return path
+    sources = sorted(AMEX_RAW_DIR.glob('*.csv'))
+    if len(sources) != 1:
+        listed = '; '.join(p.name for p in sources) or 'ninguno'
+        raise ValueError(f'Hay {len(sources)} CSV en {AMEX_RAW_DIR} ({listed}). Indique cuál procesar con --statement.')
+    return sources[0]
+
+
+def select_ledger(ledger_path=None):
+    chosen = ledger_path or os.environ.get('RENTIFY_VENDOR_LEDGER')
+    path = Path(chosen).expanduser().resolve() if chosen else VENDOR_LEDGER
+    if not Path(path).is_file():
+        raise ValueError(f'Vendor Ledger no encontrado: {path}')
+    return Path(path)
+
+
+def run_approved_pipeline(state_dir=None, *, review_config=None, statement_path=None, ledger_path=None):
     from scripts.review.pipeline import advance_review
     if review_config is None and os.environ.get('RENTIFY_REVIEW_CONFIG'):
         review_config = json.loads(Path(os.environ['RENTIFY_REVIEW_CONFIG']).read_text(encoding='utf-8-sig'))
-    sources = sorted(AMEX_RAW_DIR.glob('*.csv'))
-    if len(sources) != 1:
-        raise ValueError('Se requiere exactamente un CSV AMEX para este flujo aprobado')
+    sources = [select_statement(statement_path)]
+    ledger = select_ledger(ledger_path)
     decisions = MASTER_DIR/'confirmed_amex_decisions.v2.json'
-    inputs = [sources[0], VENDOR_LEDGER, MAPPING_RULES, ENTITY_DICTIONARY, decisions]
+    inputs = [sources[0], ledger, MAPPING_RULES, ENTITY_DICTIONARY, decisions]
     digest = hashlib.sha256()
     for path in inputs:
         digest.update(path.name.encode())
@@ -179,7 +222,9 @@ def run_approved_pipeline(state_dir=None, *, review_config=None):
         period = _statement_period(sources[0])
         batch_registry.check_new_statement(registry, fingerprint=fingerprint, statement_sha256=statement_sha, period=period)
         history = batch_registry.exported_keys(registry, exclude_statement=statement_sha)
-        _precheck(sources[0], confirmations, history, period)
+        pending = batch_registry.pending_transactions(registry, fingerprint)
+        matched_elsewhere = batch_registry.documents_matched_elsewhere(registry, fingerprint)
+        _precheck(sources[0], confirmations, history, period, pending, ledger)
         root = state_dir/fingerprint
         initialize_simulation(root)
         # Persist the attempt before execution so an interrupted run cannot be duplicated.
@@ -189,7 +234,7 @@ def run_approved_pipeline(state_dir=None, *, review_config=None):
             period=period, root=root, state_dir=state_dir)
         registry.execute('COMMIT')
         registry.execute('BEGIN IMMEDIATE')
-        report = _execute(root, sources[0], confirmations, fingerprint, history=history, period=period)
+        report = _execute(root, sources[0], confirmations, fingerprint, history=history, period=period, pending=pending, matched_elsewhere=matched_elsewhere, ledger_path=ledger)
         report['execution_mode'] = 'approved_manual_amex'
         report['simulation'] = False
         report['input_files'] = [{'path':str(p), 'sha256':hashlib.sha256(p.read_bytes()).hexdigest()} for p in inputs]

@@ -20,10 +20,13 @@ class ReconciliationEngine:
     bank_reference es opcional y debe ser referencia bancaria comparable, no el
     número interno de factura. allow_fuzzy se habilita explícitamente.
     """
-    def __init__(self, ledger, window_days=5, min_score=90, allow_fuzzy=False):
+    def __init__(self, ledger, window_days=5, min_score=90, allow_fuzzy=False, require_confirmed_match=False):
         if type(window_days) is not int or window_days < 0 or not 90 <= min_score <= 100:
             raise ValueError('Ventana o umbral inválidos')
         self.ledger = ledger
+        # Con require_confirmed_match, una fracción sin factura confirmada nunca pasa a
+        # READY_TO_IMPORT: queda en revisión hasta una decisión humana explícita.
+        self.require_confirmed_match = require_confirmed_match
         self.window_days = window_days
         self.min_score = min_score
         self.allow_fuzzy = allow_fuzzy
@@ -138,9 +141,12 @@ class ReconciliationEngine:
                 except ValueError:
                     reason = 'INCOMPLETE_CLASSIFICATION'
                 else:
-                    self.ledger.classify_allocation(allocation_id, **values)
-                    results[allocation_id] = 'READY_TO_IMPORT'
-                    continue
+                    if self.require_confirmed_match:
+                        reason = 'NO_APPFOLIO_MATCH'
+                    else:
+                        self.ledger.classify_allocation(allocation_id, **values)
+                        results[allocation_id] = 'READY_TO_IMPORT'
+                        continue
             self.ledger.create_exception(allocation_id, f'reconciliation_{allocation_id}', reason,
                 dict(candidate_invoice_ids=[c[0]['invoice_id'] for c in candidates],
                      candidate_evidence=[{key:c[0].get(key) for key in ('invoice_id','reference','bank_account','source_lines','source_file_hash')} for c in candidates],

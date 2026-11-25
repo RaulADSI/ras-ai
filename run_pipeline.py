@@ -126,10 +126,10 @@ class PipelineOrchestrator:
             "error_message": error_msg
         })
 
-    def run(self) -> bool:
+    def run(self, statement=None, ledger=None) -> bool:
         from scripts.approved_pipeline import run_approved_pipeline
         try:
-            report = run_approved_pipeline()
+            report = run_approved_pipeline(statement_path=statement, ledger_path=ledger)
             self.logger.info("AMEX completado: %s", report['outputs'])
             return True
         except Exception:
@@ -320,5 +320,10 @@ class PipelineOrchestrator:
 
 
 if __name__ == "__main__":
+    import argparse
+    parser = argparse.ArgumentParser(description='Conciliación AMEX contra AppFolio (no importa en AppFolio).')
+    parser.add_argument('--statement', help='CSV del statement AMEX a procesar')
+    parser.add_argument('--ledger', help='CSV del Vendor Ledger de AppFolio (por defecto data/raw/appfolio/vendor_ledger.csv)')
+    args = parser.parse_args()
     orchestrator = PipelineOrchestrator()
-    sys.exit(0 if orchestrator.run() else 1)
+    sys.exit(0 if orchestrator.run(args.statement, args.ledger) else 1)

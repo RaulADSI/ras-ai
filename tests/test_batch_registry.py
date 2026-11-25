@@ -23,16 +23,49 @@ def test_guard_blocks_transactions_exported_from_another_statement():
     br.guard_duplicates({'details': [_d('n2', '2026-08-04', 1, 'X')]}, history)
 
 
-def test_period_and_overlap_rules(tmp_path):
-    conn = sqlite3.connect(':memory:', isolation_level=None)
-    conn.execute('CREATE TABLE runs (fingerprint TEXT PRIMARY KEY, root TEXT NOT NULL, report TEXT)')
-    br.initialize(conn)
-    assert br.statement_period([{'original_date': '2026-09-15'}, {'original_date': '2026-08-16'}]) == ('2026-08-16', '2026-09-15')
-    conn.execute("""INSERT INTO statement_batches (fingerprint,statement_sha256,period_start,period_end,root,status,created_at)
-                    VALUES ('p','s1','2026-07-01','2026-08-14',?,'PENDING','t')""", (str(tmp_path),))
-    br.check_new_statement(conn, fingerprint='n', statement_sha256='s2', period=('2026-08-16', '2026-09-15'))
-    with pytest.raises(br.BatchBlocked, match='superpone'):
-        br.check_new_statement(conn, fingerprint='n', statement_sha256='s2', period=('2026-08-14', '2026-09-15'))
+def _plan(*details):
+    plan = {'details': [], 'records': [], 'excluded': [], 'netting': [],
+            'summary': {'source_total_cents': sum(d['amount_cents'] for d in details)}}
+    contexts = {}
+    for d in details:
+        d = dict(d, row_number=d.get('row_number', 1), fractions=[{'amount_cents': d['amount_cents']}], flags=[])
+        plan['details'].append(d)
+        plan['records'].append({'provenance_hash': d['provenance_hash'], 'original_date': d['date']})
+        contexts[d['provenance_hash']] = {'merchant': d['merchant_original']}
+    return plan, contexts
+
+
+def _pending(*details):
+    groups = {}
+    for d in details:
+        groups.setdefault(br._base_key(d), []).append({'fingerprint': 'julago', 'row_number': 34})
+    return groups
+
+
+def test_same_day_different_purchases_are_not_shared():
+    pending = _pending(_d('p1', '2026-08-16', 18500, 'STARLINK INTERNET HAWTHORNE CA'))
+    plan, ctx = _plan(_d('s1', '2026-08-16', 6682, 'AMAZON.COM*5A8N26ET1AMZN.COM/BILL WA'))
+    assert br.separate_shared(plan, ctx, pending) == []
+    assert [d['provenance_hash'] for d in plan['details']] == ['s1'] and plan['excluded'] == []
+
+
+def test_repeated_transaction_is_set_aside_and_identified():
+    pending = _pending(_d('p1', '2026-08-16', 6409, 'THE HOME DEPOT HIALEAH FL'))
+    plan, ctx = _plan(_d('s1', '2026-08-16', 6409, 'THE HOME DEPOT      HIALEAH   FL'), _d('s2', '2026-08-20', 1000, 'ACE'))
+    affected = br.separate_shared(plan, ctx, pending)
+    assert [(a['provenance_hash'], a['reason']) for a in affected] == [('s1', 'SHARED_WITH_PENDING_BATCH')]
+    assert [d['provenance_hash'] for d in plan['details']] == ['s2']
+    assert plan['excluded'][0]['reason'] == 'SHARED_WITH_PENDING_BATCH' and plan['excluded'][0]['pending_batches'] == ['julago']
+    assert plan['summary']['control_valid']
+
+
+def test_identical_purchase_with_different_counts_is_ambiguous():
+    pending = _pending(_d('p1', '2026-08-16', 3999, 'AMAZON.COM'))
+    plan, ctx = _plan(_d('s1', '2026-08-16', 3999, 'AMAZON.COM'), _d('s2', '2026-08-16', 3999, 'AMAZON.COM'))
+    affected = br.separate_shared(plan, ctx, pending)
+    assert {a['provenance_hash'] for a in affected} == {'s1', 's2'}
+    assert {a['reason'] for a in affected} == {'AMBIGUOUS_SHARED_WITH_PENDING_BATCH'}
+    assert plan['details'] == [] and len(plan['excluded']) == 2 and plan['summary']['control_valid']
 
 
 def test_remove_temporaries_refuses_paths_outside_state(tmp_path):

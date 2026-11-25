@@ -45,9 +45,55 @@ def _verify_coverage_invariants(conn):
                 mismatched_transactions=len(problems), details=problems)
 
 
+def _apply_statement_match(ledger, conn, details, appfolio, period, exclude_provenance, exclude_lines, exclude_documents=()):
+    """Persiste el resultado del matcher: vínculos con evidencia y excepciones explicadas."""
+    from scripts.reconciliation.statement_matcher import match_statement, allocation_invoice_id
+    results, used = match_statement(details, appfolio, period=period, exclude_lines=exclude_lines,
+                                    exclude_provenance=exclude_provenance, exclude_documents=exclude_documents)
+    pending = {}
+    for allocation in ledger.pending_allocations():
+        provenance = conn.execute('SELECT provenance_hash FROM transactions WHERE id=?', (allocation['transaction_id'],)).fetchone()[0]
+        pending.setdefault(provenance, []).append(allocation)
+    rows = {d['provenance_hash']: d['row_number'] for d in details}
+    handled, summary = set(), {}
+    for provenance, result in results.items():
+        allocations = pending.get(provenance, [])
+        status = result['status']
+        key = status + ('_' + result['method'] if status == 'MATCHED' else '')
+        summary[key] = summary.get(key, 0) + 1
+        for allocation in allocations:
+            if status == 'MATCHED':
+                doc = result['document']
+                ledger.match_invoice(allocation['id'], allocation_invoice_id(result, provenance, allocation['id']), dict(
+                    method=result['method'], appfolio_document=doc['doc_id'], document_kind=doc['kind'],
+                    vendor_original=doc['vendor'], reference=doc['reference'], bill_date=doc['bill_date'],
+                    paid_date=doc['paid_date'], document_amount_cents=doc['amount_cents'], source_lines=list(doc['lines']),
+                    source_file_hash=doc['source_file_hash'], date_gap_days=doc['date_gap_days'], vendor_rule=doc['vendor_rule'],
+                    group_members=[rows.get(m) for m in doc.get('members', [])],
+                    resolution=result.get('resolution'), discarded_alternatives=[dict(doc_id=a['doc_id'], kind=a['kind'], bill_date=a['bill_date'], lines=list(a['lines'])) for a in result.get('discarded_alternatives', [])],
+                    amount_cents=allocation['amount_cents']))
+            else:
+                if status == 'NO_MATCH':
+                    continue
+                reason = 'AMBIGUOUS_APPFOLIO_MATCH' if status == 'AMBIGUOUS' else 'COMPENSATED_PURCHASE_CREDIT'
+                metadata = dict(detail=result.get('reason'), candidates=[
+                    {k: c.get(k) for k in ('doc_id', 'kind', 'vendor', 'reference', 'bill_date', 'amount_cents', 'lines', 'date_gap_days')}
+                    for c in result.get('candidates', [])]) if status == 'AMBIGUOUS' else dict(
+                    pair_rows=[rows.get(p) for p in result['pair']], evidence=result['evidence'])
+                ledger.create_exception(allocation['id'], f"reconciliation_{allocation['id']}", reason, metadata)
+            handled.add(allocation['id'])
+    from scripts.reconciliation.statement_matcher import near_matches
+    near = near_matches(details, appfolio, results, used_lines=used, exclude_documents=exclude_documents)
+    near_rows = [dict(row=rows.get(p), provenance_hash=p, findings=f) for p, f in near.items()]
+    return handled, dict(transactions=summary, appfolio_lines_used=len(used), near_matches=near_rows,
+                         results={p: {k: r.get(k) for k in ('status', 'method', 'reason', 'resolution')} for p, r in results.items()})
+
+
 def run_pipeline_simulation(db_path, raw_records, invoices, classification_rules,
                             inbox_dir, processed_dir, failed_dir, export_dir,
-                            *, reconciliation_blockers=None, approved_business_plans=None):
+                            *, reconciliation_blockers=None, approved_business_plans=None,
+                            statement_details=None, appfolio=None, statement_period=None,
+                            exclude_provenance=(), exclude_lines=(), exclude_documents=(), require_confirmed_match=False):
     db_path = Path(db_path).resolve()
     root = db_path.parent
     production = DATA_DIR.resolve()
@@ -97,8 +143,20 @@ def run_pipeline_simulation(db_path, raw_records, invoices, classification_rules
                 ledger.create_exception(allocation['id'], f"reconciliation_{allocation['id']}",
                     'UNVERIFIED_APPFOLIO_SOURCE', {'blockers': list(reconciliation_blockers)})
                 report['reconciliation'][allocation['id']] = 'REVIEW_REQUIRED'
+        elif statement_details is not None:
+            # Conciliación por transacción (individual, distribuida y agrupada) antes del motor.
+            handled, report['statement_match'] = _apply_statement_match(
+                ledger, conn, statement_details, appfolio, statement_period, exclude_provenance, exclude_lines, exclude_documents)
+            remaining = {a['id'] for a in ledger.pending_allocations()} - handled
+            review_only = [i for i in invoices if i.get('review_only')]
+            report['reconciliation'] = ReconciliationEngine(ledger, require_confirmed_match=require_confirmed_match).run(
+                review_only, classification_rules, allocation_ids=remaining)
+            for allocation_id in handled:
+                report['reconciliation'][allocation_id] = conn.execute(
+                    'SELECT eligibility_state FROM allocations WHERE id=?', (allocation_id,)).fetchone()[0]
         else:
-            report['reconciliation'] = ReconciliationEngine(ledger).run(invoices, classification_rules)
+            report['reconciliation'] = ReconciliationEngine(ledger, require_confirmed_match=require_confirmed_match).run(
+                invoices, classification_rules)
         report['stage'] = 'inbox'
         report['inbox'] = process_inbox(ledger, *directories[:3])
         report['stage'] = 'coverage'
