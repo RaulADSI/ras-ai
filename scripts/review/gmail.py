@@ -47,13 +47,3 @@ def gmail_api_sender(service):
         return result['id']
     return send
 
-
-def configured_sender():
-    provider = os.environ.get('RENTIFY_REVIEW_EMAIL_PROVIDER', 'gmail')
-    if provider == 'gmail':
-        return gmail_sender(os.environ['RENTIFY_GMAIL_TOKEN_FILE'])
-    if provider == 'smtp':
-        from scripts.review.delivery import smtp_sender
-        return smtp_sender(host=os.environ['RENTIFY_SMTP_HOST'], port=int(os.environ.get('RENTIFY_SMTP_PORT', '465')),
-                           username=os.environ['RENTIFY_SMTP_USER'], password=os.environ['RENTIFY_SMTP_PASSWORD'])
-    raise ValueError('Unsupported email provider')

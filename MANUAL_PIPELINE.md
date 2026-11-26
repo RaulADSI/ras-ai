@@ -1,10 +1,8 @@
 # Ejecución manual AMEX
 
-Milestone técnico actual: [G4 — Controlled Financial Resolution & Export](MILESTONE_G4_CONTROLLED_FINANCIAL_RESOLUTION.md).
-G4 convierte decisiones humanas en candidatos internos y auditables; no autoriza
-AppFolio. El workflow anterior permanece documentado en [Client Review Workflow](MILESTONE_CLIENT_REVIEW.md).
-La implementación y configuración están en [scripts/review/README.md](scripts/review/README.md).
-La puesta en servicio y entrega real por Gmail siguen pendientes de configuración.
+Las partidas pendientes se resuelven con una solicitud en Excel a los titulares, enviada desde
+accounting@rentify.live; sus respuestas pasan por revisión contable antes de aplicarse.
+Ese ciclo (envío, recepción, revisión y credenciales Gmail) está en [scripts/review/README.md](scripts/review/README.md).
 
 Ejecutar `python run_pipeline.py` o `python main.py`. Ambos usan el flujo AMEX aprobado. Este flujo no procesa Citi.
 
