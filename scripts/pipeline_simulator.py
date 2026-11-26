@@ -92,7 +92,7 @@ def _apply_statement_match(ledger, conn, details, appfolio, period, exclude_prov
 def run_pipeline_simulation(db_path, raw_records, invoices, classification_rules,
                             inbox_dir, processed_dir, failed_dir, export_dir,
                             *, reconciliation_blockers=None, approved_business_plans=None,
-                            statement_details=None, appfolio=None, statement_period=None,
+                            statement_details=None, appfolio=None, statement_period=None, confirmed_provenance=(),
                             exclude_provenance=(), exclude_lines=(), exclude_documents=(), require_confirmed_match=False):
     db_path = Path(db_path).resolve()
     root = db_path.parent
@@ -122,6 +122,7 @@ def run_pipeline_simulation(db_path, raw_records, invoices, classification_rules
         ledger = Ledger(conn)
         report['stage'] = 'ingestion'
         report['ingestion'] = ledger.register_transactions(raw_records)
+        confirmed_allocations = set()
         if approved_business_plans:
             ledger.apply_business_allocation_plan(approved_business_plans)
             classification_rules = {k:dict(v) for k,v in classification_rules.items()}
@@ -134,6 +135,9 @@ def run_pipeline_simulation(db_path, raw_records, invoices, classification_rules
                     if allocation['transaction_id'] == parent:
                         classification_rules[allocation['id']] = {
                             k:allocation[k] for k in ('property_code','vendor_name','gl_account','cash_account','description')}
+                        if detail['provenance_hash'] in confirmed_provenance:
+                            # Propiedad o reparto aprobados por contabilidad: clasificación confirmada.
+                            confirmed_allocations.add(allocation['id'])
             report['approved_business_plans'] = len(approved_business_plans)
         report['stage'] = 'reconciliation'
         if reconciliation_blockers:
@@ -149,13 +153,13 @@ def run_pipeline_simulation(db_path, raw_records, invoices, classification_rules
                 ledger, conn, statement_details, appfolio, statement_period, exclude_provenance, exclude_lines, exclude_documents)
             remaining = {a['id'] for a in ledger.pending_allocations()} - handled
             review_only = [i for i in invoices if i.get('review_only')]
-            report['reconciliation'] = ReconciliationEngine(ledger, require_confirmed_match=require_confirmed_match).run(
+            report['reconciliation'] = ReconciliationEngine(ledger, require_confirmed_match=require_confirmed_match, confirmed_allocations=confirmed_allocations).run(
                 review_only, classification_rules, allocation_ids=remaining)
             for allocation_id in handled:
                 report['reconciliation'][allocation_id] = conn.execute(
                     'SELECT eligibility_state FROM allocations WHERE id=?', (allocation_id,)).fetchone()[0]
         else:
-            report['reconciliation'] = ReconciliationEngine(ledger, require_confirmed_match=require_confirmed_match).run(
+            report['reconciliation'] = ReconciliationEngine(ledger, require_confirmed_match=require_confirmed_match, confirmed_allocations=confirmed_allocations).run(
                 invoices, classification_rules)
         report['stage'] = 'inbox'
         report['inbox'] = process_inbox(ledger, *directories[:3])

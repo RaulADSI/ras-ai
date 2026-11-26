@@ -52,8 +52,10 @@ def load_decisions(path):
                 raise DecisionError(f'{d["decision_id"]}: el importe de la factura difiere del cargo')
         else:
             corr = d.get('correction') or {}
-            if not corr.get('vendor_name') or not corr.get('gl_account'):
+            status = _approval_status(d)
+            if status in (None, 'APPROVED') and (not corr.get('vendor_name') or not corr.get('gl_account')):
                 raise DecisionError(f'{d["decision_id"]}: CLASSIFY requiere correction.vendor_name y gl_account')
+            _validate_assignment(d['decision_id'], corr, match['amount_cents'])
         name = Path(d['inbox_file']).name
         if name != d['inbox_file'] or not name.endswith('.csv'):
             raise DecisionError(f'{d["decision_id"]}: inbox_file debe ser un nombre .csv simple')
@@ -66,10 +68,82 @@ def load_decisions(path):
     return data
 
 
+APPROVAL_STATES = ('PROPOSED', 'APPROVED', 'REJECTED')
+
+
+def _approval_status(d):
+    """Sin approval: decisión histórica ya confirmada. Con approval: sólo APPROVED se aplica.
+
+    Una respuesta del titular aporta propiedad y evidencia, pero no es una decisión contable:
+    queda PROPOSED hasta que contabilidad la revise y complete el GL.
+    """
+    approval = d.get('approval')
+    if approval is None:
+        return None
+    if not isinstance(approval, dict) or approval.get('status') not in APPROVAL_STATES:
+        raise DecisionError(f'{d["decision_id"]}: approval.status debe ser uno de {APPROVAL_STATES}')
+    if approval['status'] != 'PROPOSED' and (not approval.get('by') or not approval.get('at')):
+        raise DecisionError(f'{d["decision_id"]}: approval requiere by y at')
+    return approval['status']
+
+
+def _validate_assignment(decision_id, corr, amount_cents):
+    """Propiedad única (property_code) o reparto (allocations) que cubre exactamente el cargo."""
+    if 'property_code' in corr and 'allocations' in corr:
+        raise DecisionError(f'{decision_id}: use property_code o allocations, no ambos')
+    if 'property_code' in corr and (not isinstance(corr['property_code'], str) or not corr['property_code'].strip()):
+        raise DecisionError(f'{decision_id}: property_code vacío')
+    if 'allocations' in corr:
+        parts = corr['allocations']
+        if not isinstance(parts, list) or len(parts) < 2:
+            raise DecisionError(f'{decision_id}: allocations requiere al menos dos propiedades')
+        for part in parts:
+            if not isinstance(part, dict) or not str(part.get('property_code', '')).strip() or type(part.get('amount_cents')) is not int:
+                raise DecisionError(f'{decision_id}: cada parte requiere property_code y amount_cents entero')
+            if part['amount_cents'] == 0 or (part['amount_cents'] > 0) != (amount_cents > 0):
+                raise DecisionError(f'{decision_id}: cada parte debe ser distinta de cero y con el signo del cargo')
+        if sum(p['amount_cents'] for p in parts) != amount_cents:
+            raise DecisionError(f'{decision_id}: el reparto no suma el importe del cargo')
+        if len({p['property_code'] for p in parts}) != len(parts):
+            raise DecisionError(f'{decision_id}: propiedad repetida en el reparto')
+
+
+def assigned_fractions(d, detail):
+    """Fracciones que fija una decisión con propiedad o reparto; None si conserva la del statement."""
+    corr = d.get('correction') or {}
+    if 'allocations' in corr:
+        return [dict(property_code=p['property_code'].strip(), amount_cents=p['amount_cents']) for p in corr['allocations']]
+    if 'property_code' in corr:
+        return [dict(property_code=corr['property_code'].strip(), amount_cents=detail['amount_cents'])]
+    return None
+
+
+def property_assignments(data, applied, plan):
+    """Planes de asignación aprobados: la transacción nace con su propiedad o reparto antes de conciliar."""
+    by_id = {d['decision_id']: d for d in data['decisions']}
+    details = {det['provenance_hash']: det for det in plan['details']}
+    out = []
+    for decision_id in applied:
+        d = by_id[decision_id]
+        if d['action'] != 'CLASSIFY':
+            continue
+        detail = details[d['provenance_hash']]
+        fractions = assigned_fractions(d, detail)
+        if fractions is None:
+            continue
+        corr = d['correction']
+        out.append(dict(detail, fractions=fractions, flags=[], property_resolved=fractions[0]['property_code'],
+                        vendor_name=corr['vendor_name'], gl_account=corr['gl_account'], decision_id=decision_id))
+    return out
+
+
 def legacy_confirmations(data):
     """Forma {importe: hash} que consumen seed_pending y la verificación previa."""
     out = {}
     for d in data['decisions']:
+        if d.get('approval') is not None:
+            # Las respuestas de titulares se rederivan de su archivo de respuesta; no son confirmaciones históricas.
+            continue
         key = str(d['match']['amount_cents'])
         if key in out:
             raise DecisionError(f'Dos decisiones con el mismo importe {key}: el registro de recuperación no puede distinguirlas')
@@ -116,6 +190,11 @@ def apply_decisions(data, plan, invoices, root, lookup_vendor_alias, period=None
         if period and not (period[0] <= match['date'] <= period[1]):
             skipped.append(dict(decision_id=d['decision_id'], date=match['date'], reason='NOT_IN_STATEMENT'))
             continue
+        status = _approval_status(d)
+        if status in ('PROPOSED', 'REJECTED'):
+            skipped.append(dict(decision_id=d['decision_id'], date=match['date'],
+                                reason='AWAITING_ACCOUNTING_REVIEW' if status == 'PROPOSED' else 'REJECTED_BY_ACCOUNTING'))
+            continue
         found = [(i, det) for i, det in enumerate(plan['details'], 1)
                  if det['provenance_hash'] == d['provenance_hash']]
         if len(found) != 1:
@@ -135,21 +214,28 @@ def apply_decisions(data, plan, invoices, root, lookup_vendor_alias, period=None
             corrected = {'appfolio_invoice_id': cand[0]['invoice_id']}
         else:
             corr = d['correction']
-            conflict = appfolio_conflict(detail, invoices, detail['property_resolved'])
+            fractions = assigned_fractions(d, detail)
+            conflict = []
+            for code in ([f['property_code'] for f in fractions] if fractions else [detail['property_resolved']]):
+                conflict += [i for i in appfolio_conflict(detail, invoices, code) if i not in conflict]
             if conflict:
                 # Una decisión de importar no se aplica si AppFolio ya muestra ese gasto: quedaría duplicado.
                 skipped.append(dict(decision_id=d['decision_id'], date=match['date'], reason='CONFLICTS_WITH_APPFOLIO',
                                     evidence=[dict(vendor=i['vendor_name'], reference=i['reference'], bill_date=i.get('bill_date') or i['date'],
                                                    amount_cents=i['amount_cents'], source_lines=i['source_lines']) for i in conflict]))
                 continue
-            corrected = dict(property_code=detail['property_resolved'], vendor_name=corr['vendor_name'],
-                             gl_account=corr['gl_account'], cash_account=detail['cash_account'],
-                             description=detail['merchant_original'])
+            corrected = dict(property_code=fractions[0]['property_code'] if fractions else detail['property_resolved'],
+                             vendor_name=corr['vendor_name'], gl_account=corr['gl_account'],
+                             cash_account=detail['cash_account'], description=detail['merchant_original'])
             if d.get('new_vendor_required'):
                 new_vendor_rows.append(dict(status='NEW_VENDOR_REQUIRED', vendor_name=corr['vendor_name'],
                                             merchant_raw=detail['merchant_original'], property=corrected['property_code'],
                                             gl_account=corr['gl_account'], amount=_cents(detail['amount_cents']),
                                             date=detail['date'], provenance_hash=detail['provenance_hash']))
+            if fractions:
+                # Propiedad o reparto asignados: se aplican como plan antes de conciliar (property_assignments).
+                applied.append(d['decision_id'])
+                continue
         with (root/'inbox'/d['inbox_file']).open('w', newline='', encoding='utf-8') as f:
             writer = csv.DictWriter(f, fieldnames=INBOX_FIELDS)
             writer.writeheader()

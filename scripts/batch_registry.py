@@ -148,12 +148,20 @@ def check_reuse(conn, fingerprint):
 
 
 def check_new_statement(conn, *, fingerprint, statement_sha256, period):
-    """Valida que un statement nuevo pueda iniciar un lote. No modifica nada."""
-    for fp, status, name in conn.execute(
-            'SELECT fingerprint,status,statement_name FROM statement_batches WHERE statement_sha256=? AND fingerprint<>?',
-            (statement_sha256, fingerprint)):
+    """Valida que un statement nuevo pueda iniciar un lote. No modifica nada.
+
+    Devuelve los lotes del mismo statement que este reproceso reemplaza: sólo los que no exportaron nada
+    (p. ej. tras aprobar respuestas de titulares). Con exportaciones el reproceso sigue bloqueado.
+    """
+    replaceable = []
+    for fp, status, name, root in conn.execute(
+            'SELECT fingerprint,status,statement_name,root FROM statement_batches WHERE statement_sha256=? AND fingerprint<>?',
+            (statement_sha256, fingerprint)).fetchall():
         if status == 'ARCHIVED':
             raise BatchBlocked(f'Este statement ya fue procesado y archivado (lote {fp[:12]}). No se generan de nuevo sus facturas.')
+        if status in ('PENDING', 'ACTIVE') and not _ledger_has_exports(root):
+            replaceable.append(fp)
+            continue
         if status != 'FAILED':
             raise BatchBlocked('Los archivos cambiaron después de iniciar un lote. Requiere revisar el lote anterior '
                                'antes de crear otra exportación; no borre el estado persistente.')
@@ -161,13 +169,23 @@ def check_new_statement(conn, *, fingerprint, statement_sha256, period):
                                  (fingerprint,)):
         if _ledger_has_exports(root):
             raise BatchBlocked(f'Hay una ejecución interrumpida con exportaciones (lote {fp[:12]}); requiere recuperación antes de un statement nuevo.')
+    return replaceable
 
 
-def pending_transactions(conn, exclude_fingerprint):
+def replace_same_statement(conn, fingerprints, new_fingerprint):
+    """Cierra los lotes reemplazados por un reproceso del mismo statement; su historial se conserva."""
+    for fp in fingerprints:
+        conn.execute("UPDATE statement_batches SET status='FAILED', closed_at=?, closed_reason=? WHERE fingerprint=?",
+                     (_now(), f'reemplazado por reproceso del mismo statement sin exportaciones (lote {new_fingerprint[:12]})', fp))
+
+
+def pending_transactions(conn, exclude_fingerprint, also_exclude=()):
     """Movimientos de los lotes PENDING (carpeta intacta), agrupados por identidad de contenido."""
     groups = {}
     for fp, root, name in conn.execute("SELECT fingerprint, root, statement_name FROM statement_batches WHERE status='PENDING' AND fingerprint<>?",
-                                       (exclude_fingerprint,)):
+                                       (exclude_fingerprint,)).fetchall():
+        if fp in also_exclude:
+            continue
         plan_file = Path(root) / 'business_plan.json'
         if not plan_file.exists():
             raise BatchBlocked(f'El lote con pendientes {name or fp[:12]} no tiene business_plan.json; no se puede comparar por contenido.')
@@ -394,8 +412,12 @@ def record_matched_documents(conn, fingerprint, root):
     return n
 
 
-def documents_matched_elsewhere(conn, fingerprint):
-    return {r[0] for r in conn.execute('SELECT DISTINCT document_key FROM matched_documents WHERE fingerprint<>?', (fingerprint,))}
+def documents_matched_elsewhere(conn, fingerprint, also_exclude=()):
+    """Documentos vinculados por otros lotes vigentes; los lotes FAILED o reemplazados no reservan documentos."""
+    rows = conn.execute("SELECT DISTINCT m.document_key, m.fingerprint FROM matched_documents m "
+                        "LEFT JOIN statement_batches b ON b.fingerprint=m.fingerprint "
+                        "WHERE m.fingerprint<>? AND COALESCE(b.status,'') <> 'FAILED'", (fingerprint,))
+    return {key for key, fp in rows if fp not in also_exclude}
 
 
 def guard_duplicates(plan, history):

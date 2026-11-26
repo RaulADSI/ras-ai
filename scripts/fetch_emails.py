@@ -5,20 +5,25 @@ from google_auth_oauthlib.flow import InstalledAppFlow
 from google.auth.transport.requests import Request
 from googleapiclient.discovery import build
 
-# Si modificas estos alcances, elimina el archivo token.json.
+# Si modificas estos alcances, elimina el token de lectura.
 SCOPES = ['https://www.googleapis.com/auth/gmail.readonly']
+# Cliente OAuth y token de sólo lectura fuera de OneDrive y del repositorio (mismos que usa recibir_respuesta_amex).
+SECRETS = os.path.join(os.environ.get('LOCALAPPDATA', os.path.expanduser('~')), 'Rentify', 'secrets')
+CLIENT_SECRET = os.environ.get('RENTIFY_GMAIL_CLIENT_SECRET') or os.path.join(SECRETS, 'client_secret.json')
+READ_TOKEN = os.environ.get('RENTIFY_GMAIL_READ_TOKEN') or os.path.join(SECRETS, 'review-gmail-read-token.json')
 
 def get_gmail_service():
     creds = None
-    if os.path.exists('token.json'):
-        creds = Credentials.from_authorized_user_file('token.json', SCOPES)
+    if os.path.exists(READ_TOKEN):
+        creds = Credentials.from_authorized_user_file(READ_TOKEN, SCOPES)
     if not creds or not creds.valid:
         if creds and creds.expired and creds.refresh_token:
             creds.refresh(Request())
         else:
-            flow = InstalledAppFlow.from_client_secrets_file('credentials.json', SCOPES)
+            flow = InstalledAppFlow.from_client_secrets_file(CLIENT_SECRET, SCOPES)
             creds = flow.run_local_server(port=0)
-        with open('token.json', 'w') as token:
+        os.makedirs(os.path.dirname(READ_TOKEN), exist_ok=True)
+        with open(READ_TOKEN, 'w') as token:
             token.write(creds.to_json())
     return build('gmail', 'v1', credentials=creds)
 

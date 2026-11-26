@@ -20,13 +20,16 @@ class ReconciliationEngine:
     bank_reference es opcional y debe ser referencia bancaria comparable, no el
     número interno de factura. allow_fuzzy se habilita explícitamente.
     """
-    def __init__(self, ledger, window_days=5, min_score=90, allow_fuzzy=False, require_confirmed_match=False):
+    def __init__(self, ledger, window_days=5, min_score=90, allow_fuzzy=False, require_confirmed_match=False,
+                 confirmed_allocations=frozenset()):
         if type(window_days) is not int or window_days < 0 or not 90 <= min_score <= 100:
             raise ValueError('Ventana o umbral inválidos')
         self.ledger = ledger
         # Con require_confirmed_match, una fracción sin factura confirmada nunca pasa a
         # READY_TO_IMPORT: queda en revisión hasta una decisión humana explícita.
         self.require_confirmed_match = require_confirmed_match
+        # Fracciones con propiedad/reparto aprobados por contabilidad: su clasificación es la decisión humana.
+        self.confirmed_allocations = frozenset(confirmed_allocations)
         self.window_days = window_days
         self.min_score = min_score
         self.allow_fuzzy = allow_fuzzy
@@ -141,7 +144,7 @@ class ReconciliationEngine:
                 except ValueError:
                     reason = 'INCOMPLETE_CLASSIFICATION'
                 else:
-                    if self.require_confirmed_match:
+                    if self.require_confirmed_match and allocation_id not in self.confirmed_allocations:
                         reason = 'NO_APPFOLIO_MATCH'
                     else:
                         self.ledger.classify_allocation(allocation_id, **values)

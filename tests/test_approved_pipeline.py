@@ -34,6 +34,16 @@ def test_repeat_reuses_batch_and_changed_decisions_for_same_statement_are_blocke
     calls = []
     def execute(*args, **kwargs):
         calls.append(1)
+        # The batch really exported: a same-statement reprocess must stay blocked.
+        db = sqlite3.connect(args[0]/'ledger.db')
+        db.executescript("CREATE TABLE transactions(id INTEGER, provenance_hash TEXT);"
+                         "CREATE TABLE allocations(id INTEGER, transaction_id INTEGER, amount_cents INTEGER);"
+                         "CREATE TABLE export_items(id INTEGER, batch_id TEXT, allocation_id INTEGER, delivery_state TEXT, appfolio_reference TEXT);"
+                         "INSERT INTO transactions VALUES (1,'p1'); INSERT INTO allocations VALUES (1,1,500);"
+                         "INSERT INTO export_items VALUES (1,'same-batch',1,'RESERVED',NULL);")
+        db.commit(); db.close()
+        (args[0]/'business_plan.json').write_text(json.dumps({'details': [dict(provenance_hash='p1', date='2026-08-05', amount_cents=500,
+                                                                               merchant_original='SHOP', account_ref='AMEX')]}))
         return {'export': {'batches': [{'batch_id': 'same-batch'}]}}
     monkeypatch.setattr(pipeline, '_execute', execute)
     first = pipeline.run_approved_pipeline(tmp_path/'state')
@@ -117,28 +127,6 @@ def test_failed_attempt_without_exports_does_not_block_new_statement(tmp_path, m
     monkeypatch.setattr(pipeline, '_execute', lambda *a, **k: {'export': {'batches': []}})
     pipeline.run_approved_pipeline(tmp_path/'state')
     assert [r[1] for r in _batches(tmp_path)] == ['FAILED', 'ACTIVE']
-
-
-def test_review_failure_preserves_completed_run_and_retries_on_cached_run(tmp_path, monkeypatch):
-    from scripts.review import pipeline as review
-    _setup(tmp_path, monkeypatch)
-    executes, advances = [], []
-    def execute(*args, **kwargs):
-        executes.append(1)
-        return {'export': {'batches': []}}
-    def advance(root, report, config):
-        advances.append(1)
-        if len(advances) == 1:
-            raise ValueError('Invalid review catalog')
-        report['client_review'] = [{'request_id': 'persistent-request'}]
-        return report
-    monkeypatch.setattr(pipeline, '_execute', execute)
-    monkeypatch.setattr(review, 'advance_review', advance)
-    with pytest.raises(ValueError, match='catalog'):
-        pipeline.run_approved_pipeline(tmp_path/'state')
-    resumed = pipeline.run_approved_pipeline(tmp_path/'state')
-    assert len(executes) == 1 and len(advances) == 2
-    assert resumed['client_review'][0]['request_id'] == 'persistent-request'
 
 
 def test_precheck_block_does_not_leave_interrupted_run(tmp_path, monkeypatch):

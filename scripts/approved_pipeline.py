@@ -17,7 +17,7 @@ from scripts.reconciliation.appfolio_adapter import read_appfolio_ledger
 from scripts.ingestion.amex_ledger_adapter import read_annotated_amex_csv
 from scripts.persistence.ledger import connect
 from scripts.provenance_reconciliation import initialize_registry, seed_pending, ready_for_rerun
-from scripts.amex_decisions import load_decisions, legacy_confirmations, apply_decisions
+from scripts.amex_decisions import load_decisions, legacy_confirmations, apply_decisions, property_assignments
 from scripts import batch_registry
 
 
@@ -70,6 +70,7 @@ def _execute(root, source_path, confirmations, fingerprint, *, history=None, per
     # Decisiones confirmadas por el usuario: data/master/confirmed_amex_decisions.v2.json
     applied,skipped=apply_decisions(confirmations,plan,app['invoices'],root,lookup_vendor_alias,period=period)
     hints=tuple(confirmations.get('approved_business_plan_hints',[]))
+    assignments=property_assignments(confirmations,applied,plan)
     if period is None:
         period=batch_registry.statement_period(raw['records'])
     # Las decisiones humanas aplicadas prevalecen: sus transacciones y facturas no pasan por el matcher.
@@ -81,7 +82,7 @@ def _execute(root, source_path, confirmations, fingerprint, *, history=None, per
             for inv in app['invoices']:
                 if inv['reference']==x['invoice']['reference'] and inv['amount_cents']==x['invoice']['amount_cents']:
                     exclude_lines.update(inv['source_lines'])
-    report=run_pipeline_simulation(root/'ledger.db',plan['records'],app['invoices']+app['other_accounts'],classes,root/'inbox',root/'processed',root/'failed',root/'exports',approved_business_plans=[d for d in plan['details'] if d['property_hint'] in hints],
+    report=run_pipeline_simulation(root/'ledger.db',plan['records'],app['invoices']+app['other_accounts'],classes,root/'inbox',root/'processed',root/'failed',root/'exports',approved_business_plans=[d for d in plan['details'] if d['property_hint'] in hints]+assignments,confirmed_provenance={a['provenance_hash'] for a in assignments},
         statement_details=plan['details'],appfolio=app,statement_period=period,exclude_provenance=exclude_provenance,exclude_lines=exclude_lines,exclude_documents=matched_elsewhere,require_confirmed_match=True)
     c=connect(root/'ledger.db')
     report['totals_by_state']={state:amount for state,amount in c.execute('SELECT eligibility_state,SUM(amount_cents) FROM allocations GROUP BY eligibility_state')}
@@ -129,13 +130,12 @@ def _publish(report, root):
         outputs['bulk'] = str(destination.resolve())
         bulk_files.append(dict(batch_id=batch['batch_id'], path=str(destination.resolve())))
     outputs['bulk_files'] = bulk_files
-    reports = [('new_vendors_required.csv', AUDIT_DIR/'new_vendors_required.csv')]
+    reports = [('new_vendors_required.csv', AUDIT_DIR/'new_vendors_required.csv'),
+               ('unresolved_properties.html', AUDIT_DIR/'propiedades_sin_resolver_amex.html')]
     if (root/'conciliacion_amex.xlsx').exists():
         period = report.get('statement_period') or []
         suffix = '_'.join(period) if period else 'sin_periodo'
         reports.append(('conciliacion_amex.xlsx', AUDIT_DIR/f'conciliacion_amex_{suffix}.xlsx'))
-    if not report.get('client_review'):
-        reports.append(('unresolved_properties.html', AUDIT_DIR/'propiedades_sin_resolver_amex.html'))
     for name, destination in reports:
         temporary = destination.with_suffix('.tmp')
         shutil.copyfile(root/name, temporary)
@@ -171,10 +171,7 @@ def select_ledger(ledger_path=None):
     return Path(path)
 
 
-def run_approved_pipeline(state_dir=None, *, review_config=None, statement_path=None, ledger_path=None):
-    from scripts.review.pipeline import advance_review
-    if review_config is None and os.environ.get('RENTIFY_REVIEW_CONFIG'):
-        review_config = json.loads(Path(os.environ['RENTIFY_REVIEW_CONFIG']).read_text(encoding='utf-8-sig'))
+def run_approved_pipeline(state_dir=None, *, statement_path=None, ledger_path=None):
     sources = [select_statement(statement_path)]
     ledger = select_ledger(ledger_path)
     decisions = MASTER_DIR/'confirmed_amex_decisions.v2.json'
@@ -200,7 +197,6 @@ def run_approved_pipeline(state_dir=None, *, review_config=None, statement_path=
             batch_registry.check_reuse(registry, fingerprint)
             report = json.loads(previous[2])
             report['reused_existing_batch'] = True
-            report = advance_review(Path(previous[1]), report, review_config)
             result = _publish(report, Path(previous[1]))
             registry.execute('UPDATE runs SET report=? WHERE fingerprint=?', (json.dumps(report), fingerprint))
             registry.execute('COMMIT')
@@ -220,10 +216,10 @@ def run_approved_pipeline(state_dir=None, *, review_config=None, statement_path=
             raise ValueError('Recuperación preparada; falta aplicar resoluciones de procedencia aprobadas.')
         statement_sha = hashlib.sha256(sources[0].read_bytes()).hexdigest()
         period = _statement_period(sources[0])
-        batch_registry.check_new_statement(registry, fingerprint=fingerprint, statement_sha256=statement_sha, period=period)
+        replaced = batch_registry.check_new_statement(registry, fingerprint=fingerprint, statement_sha256=statement_sha, period=period) or []
         history = batch_registry.exported_keys(registry, exclude_statement=statement_sha)
-        pending = batch_registry.pending_transactions(registry, fingerprint)
-        matched_elsewhere = batch_registry.documents_matched_elsewhere(registry, fingerprint)
+        pending = batch_registry.pending_transactions(registry, fingerprint, also_exclude=replaced)
+        matched_elsewhere = batch_registry.documents_matched_elsewhere(registry, fingerprint, also_exclude=replaced)
         _precheck(sources[0], confirmations, history, period, pending, ledger)
         root = state_dir/fingerprint
         initialize_simulation(root)
@@ -240,17 +236,13 @@ def run_approved_pipeline(state_dir=None, *, review_config=None, statement_path=
         report['input_files'] = [{'path':str(p), 'sha256':hashlib.sha256(p.read_bytes()).hexdigest()} for p in inputs]
         report['statement_period'] = list(period)
         batch_registry.record_completion(registry, fingerprint=fingerprint, statement_sha256=statement_sha, root=root, report=report)
+        batch_registry.replace_same_statement(registry, replaced, fingerprint)
+        report['replaced_batches'] = list(replaced)
         archived = batch_registry.supersede_previous(registry, fingerprint=fingerprint, state_dir=state_dir)
         report['superseded_batches'] = [m['fingerprint'] for m in archived]
         registry.execute('UPDATE runs SET report=? WHERE fingerprint=?', (json.dumps(report), fingerprint))
         registry.execute('COMMIT')
         batch_registry.remove_temporaries(archived, state_dir)
-        # A review configuration/delivery failure must not strand a completed
-        # accounting run as an interrupted ingestion. Resume from this checkpoint.
-        registry.execute('BEGIN IMMEDIATE')
-        report = advance_review(root, report, review_config)
-        registry.execute('UPDATE runs SET report=? WHERE fingerprint=?', (json.dumps(report), fingerprint))
-        registry.execute('COMMIT')
         return _publish(report, root)
     finally:
         registry.close()
