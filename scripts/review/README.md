@@ -23,19 +23,28 @@ El token de lectura se crea la primera vez que corre `python scripts/fetch_email
 
 ## Ciclo
 
-1. **Solicitud.** Excel con las partidas pendientes de cada titular y menú desplegable de propiedades
-   (incluye opciones "ALL BUILDINGS" que reparten en partes iguales). El listado congelado de la solicitud
-   (`listado_solicitudes.json`) conserva transacciones, opciones del menú y su destino AppFolio.
+1. **Solicitud**, después de correr el pipeline con `--statement`:
+   ```
+   python -m scripts.review.solicitud_amex
+   ```
+   Toma la última corrida publicada (`audit/manual_pipeline_report.json`), agrupa por titular las partidas en
+   revisión y crea `audit/solicitudes/<inicio>_<fin>/` con `amex_pending_charges_<inicio>_<fin>.xlsx` y el
+   listado congelado. El menú sale de `data/master/property_menu.json` (editable; cada destino se valida
+   contra el directorio de AppFolio; `split_group` reparte en partes iguales). Por regla va a
+   ricky@rentify.live (`--para` para otro). Un statement ya solicitado no se regenera.
 2. **Envío** desde accounting@rentify.live (`enviar_solicitud_amex.py`):
    - `--prueba` envía sólo a accounting; `--verificar-prueba --remitente ... --responder-a ...` registra lo
-     observado; `--enviar` exige la prueba verificada y comprueba la huella de los adjuntos.
-   - El registro `envios_programaticos.json` guarda destinatario, IDs y huellas. Un resultado incierto
-     bloquea el reintento hasta revisar el buzón; una solicitud enviada no se repite.
-3. **Recepción** (`recibir_respuesta_amex.py`): descarga del hilo los adjuntos CSV/Excel de otros remitentes,
-   sin sobrescribir, y muestra el comando de intake.
+     observado. La prueba verificada vale para los envíos siguientes.
+   - `--enviar [--solicitud <carpeta>] [--nota "..."]` envía la última solicitud generada; comprueba la
+     huella del Excel y no repite un statement ya solicitado.
+   - El registro único `audit/solicitudes/envios.json` guarda destinatario, período, IDs y huellas. Un
+     resultado incierto bloquea el reintento hasta revisar el buzón.
+3. **Recepción**: `python -m scripts.review.recibir_respuesta_amex [--solicitud <carpeta>]` descarga del hilo
+   los adjuntos CSV/Excel de otros remitentes a `<carpeta>/respuestas/`, sin sobrescribir, y muestra el
+   comando de intake.
 4. **Intake, revisión y aprobación** (`python -m scripts.amex_cardholder_responses`):
    - `intake`: cada fila válida queda como CLASSIFY `PROPOSED`, con la respuesta como evidencia.
    - `review`: lista lo propuesto y si el destino es válido en el directorio de AppFolio.
    - `approve --by ... [--gl ...] [--property ...]`: exige GL y destino válido; `reject` descarta.
-5. **Reproceso**: `python run_pipeline.py --statement ...`. Sólo las decisiones aprobadas se aplican; un
-   statement ya exportado no se reprocesa con decisiones nuevas.
+5. **Reproceso**: `python run_pipeline.py --statement ...` aplica sólo las decisiones aprobadas y no genera CSV.
+   El cierre del lote, `--bulk-final`, genera el único bulk del statement; después ya no se reprocesa.

@@ -30,9 +30,8 @@ def _msg(mid, sender, parts):
 
 def test_downloads_only_csv_replies_from_others_once(tmp_path, monkeypatch):
     sol = tmp_path / 'sol'; sol.mkdir()
-    (sol / 'envios_programaticos.json').write_text(json.dumps([dict(kind='solicitud:req-v3', status='SENT', gmail_id='m0', request_id='req-v3')]))
-    monkeypatch.setattr(rec, 'SENT_LOG', sol / 'envios_programaticos.json')
-    monkeypatch.setattr(rec, 'RESPONSES', sol / 'respuestas'); monkeypatch.setattr(rec, 'RECEIVED_LOG', sol / 'respuestas' / 'log.json')
+    (sol / 'envios.json').write_text(json.dumps([dict(kind='solicitud:req-v3', status='SENT', gmail_id='m0', request_id='req-v3', folder='sol')]))
+    monkeypatch.setattr(rec, 'SENT_LOG', sol / 'envios.json'); monkeypatch.setattr(rec, 'ROOT', tmp_path)
     thread = dict(messages=[
         _msg('m0', 'accounting@rentify.live', [dict(filename='solicitud.csv', body=dict(data='x'))]),
         _msg('m1', 'Richard <ricky@rentify.live>', [dict(filename='', parts=[dict(filename='respuesta richard.csv', body=dict(attachmentId='a1')),

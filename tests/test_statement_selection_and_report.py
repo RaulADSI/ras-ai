@@ -87,3 +87,21 @@ def test_report_totals_holders_and_status_contrast(tmp_path):
     assert rows[0][9] == 'Registrado en AppFolio' and rows[0][18] == 'Coincide'
     assert rows[1][17] == 'NO_APPFOLIO_MATCH' and rows[1][18] == 'Coincide'
     assert [r[0] for r in wb['Por titular'].iter_rows(min_row=2, values_only=True)] == ['ANA', 'LUIS', 'Total']
+
+
+def test_report_flags_linked_but_unpaid_appfolio_bill(tmp_path):
+    statement = tmp_path / 's.csv'
+    statement.write_text('Date,Merchant,Account,Amount,GL Account,Company,Status\n9/29/2026,AFFORDABLEHOUSING,ANA,119.00,,RAS,\n')
+    db = tmp_path / 'ledger.db'
+    conn = sqlite3.connect(db)
+    conn.executescript("CREATE TABLE transactions(id INTEGER, provenance_hash TEXT); CREATE TABLE allocations(id INTEGER, transaction_id INTEGER);"
+                       "CREATE TABLE invoice_matches(allocation_id INTEGER, match_details_json TEXT);"
+                       "CREATE TABLE exceptions(allocation_id INTEGER, status TEXT, reason TEXT);"
+                       "INSERT INTO transactions VALUES (1,'h1'); INSERT INTO allocations VALUES (1,1);")
+    conn.execute('INSERT INTO invoice_matches VALUES (1,?)', (json.dumps(dict(method='individual', appfolio_paid_cents=0, appfolio_unpaid_cents=11900)),))
+    conn.commit(); conn.close()
+    plan = dict(details=[dict(provenance_hash='h1', row_number=2, date='2026-09-29', amount_cents=11900, merchant_original='AFFORDABLEHOUSING',
+                              eligibility_state='MATCHED_EXISTING')])
+    build_reconciliation_report(plan, [dict(provenance_hash='h1', account_holder='ANA')], {}, db, statement, tmp_path / 'r.xlsx')
+    row = list(load_workbook(tmp_path / 'r.xlsx')['Detalle'].iter_rows(min_row=2, values_only=True))[0]
+    assert row[9] == 'Registrado en AppFolio, sin pago Amex'

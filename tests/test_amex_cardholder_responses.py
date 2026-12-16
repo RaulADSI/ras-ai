@@ -207,3 +207,15 @@ def test_equal_split_keeps_total_and_sign():
     parts = cr.equal_split(61123, ['A', 'B', 'C', 'D', 'E'])
     assert [p['amount_cents'] for p in parts] == [12225, 12225, 12225, 12224, 12224]
     assert sum(p['amount_cents'] for p in cr.equal_split(-1001, ['A', 'B', 'C'])) == -1001
+
+
+def test_same_workbook_returned_in_waves_adds_new_rows_only(tmp_path):
+    m, dec = _manifest(tmp_path), _decisions(tmp_path)
+    first = _response(tmp_path, [_row('R2-aaaaaa', '2026-09-17', 'THE HOME DEPOT 209 HIALEAH FL', '611.23', code='P01'),
+                                 _row('R3-bbbbbb', '2026-09-18', 'NESPRESSO USA', '55.00')], 'ola1.csv')
+    assert cr.intake(first, m, responder='Richard', decisions_path=dec)['accepted'] == ['R2-aaaaaa']
+    second = _response(tmp_path, [_row('R2-aaaaaa', '2026-09-17', 'THE HOME DEPOT 209 HIALEAH FL', '611.23', code='P01'),
+                                  _row('R3-bbbbbb', '2026-09-18', 'NESPRESSO USA', '55.00', code='P02', purpose='coffee')], 'ola2.csv')
+    out = cr.intake(second, m, responder='Richard', decisions_path=dec)
+    assert out['accepted'] == ['R3-bbbbbb'] and out['unchanged'] == ['R2-aaaaaa']
+    assert len(load_decisions(dec)['decisions']) == 2

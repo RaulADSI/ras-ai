@@ -97,6 +97,30 @@ def _candidate(doc, lines, amount, gap, how, subset=False):
                 date_gap_days=gap, vendor_rule=how, source_file_hash=doc['source_file_hash'])
 
 
+def _block_subsets(line_items, amount_cents):
+    """Tramos de líneas consecutivas de importe casi igual y propiedades distintas que suman el cargo.
+
+    Es la forma en que se registra un cargo repartido por edificios; la búsqueda general de combinaciones
+    sólo devuelve dos soluciones y puede no incluirlo.
+    """
+    items = sorted(line_items, key=lambda i: i['line'])
+    out = []
+    for start in range(len(items)):
+        total, properties = 0, set()
+        for end in range(start, len(items)):
+            item = items[end]
+            if end > start and (item['line'] != items[end - 1]['line'] + 1
+                                or abs(item['amount_cents'] - items[start]['amount_cents']) > 1):
+                break
+            if item['property'] in properties:
+                break
+            properties.add(item['property'])
+            total += item['amount_cents']
+            if end > start and total == amount_cents:
+                out.append(items[start:end + 1])
+    return out
+
+
 def _individual_candidates(detail, docs, taken=frozenset()):
     out, seen = [], set()
     for doc in docs:
@@ -112,7 +136,8 @@ def _individual_candidates(detail, docs, taken=frozenset()):
                 seen.add(key); out.append(_candidate(doc, doc['lines'], doc['amount_cents'], gap, how))
             continue
         if doc['kind'] == 'distribution':
-            for subset in _exact_distribution_subsets(doc['line_items'], detail['amount_cents']):
+            for subset in list(_exact_distribution_subsets(doc['line_items'], detail['amount_cents'])) + \
+                    _block_subsets(doc['line_items'], detail['amount_cents']):
                 lines = tuple(sorted(i['line'] for i in subset))
                 if document_key(doc['vendor'], doc['reference'], doc['bill_date'], detail['amount_cents']) in taken:
                     continue
@@ -181,6 +206,37 @@ def match_statement(details, appfolio, *, period, exclude_lines=(), exclude_prov
                                    discarded_alternatives=alternatives)
                 changed = True
                 break
+    # Reparto por edificios: dentro de una distribución, la combinación que es un bloque de líneas consecutivas
+    # de importe casi igual (una por propiedad) es la forma en que se registra un cargo repartido. Si un cargo
+    # tiene exactamente un bloque y ningún otro cargo abierto reclama esas líneas como bloque, ese es su vínculo.
+    line_info = {i['line']: i for doc in docs if doc['kind'] == 'distribution' for i in doc['line_items']}
+
+    def is_block(c):
+        lines = sorted(c['lines'])
+        items = [line_info.get(line) for line in lines]
+        if not c['kind'].endswith('_subset') or len(lines) < 2 or None in items:
+            return False
+        amounts = [i['amount_cents'] for i in items]
+        properties = [i['property'] for i in items]
+        return (lines == list(range(lines[0], lines[0] + len(lines))) and max(amounts) - min(amounts) <= 1
+                and len(set(properties)) == len(properties))
+
+    changed = True
+    while changed:
+        changed = False
+        open_ph = [ph for ph in by_ph if ph not in results]
+        blocks = {ph: [c for c in live(ph) if is_block(c)] for ph in open_ph}
+        for ph in open_ph:
+            if len(blocks[ph]) != 1:
+                continue
+            block = blocks[ph][0]
+            if any(set(block['lines']) & set(x['lines']) for r in open_ph if r != ph for x in blocks[r]):
+                continue
+            used.update(block['lines'])
+            results[ph] = dict(status='MATCHED', method='individual', document=block, resolution='equal_split_block',
+                               discarded_alternatives=[c for c in cands[ph] if c['lines'] != block['lines']])
+            changed = True
+            break
     # Fecha como evidencia en conjuntos idénticos: si cada cargo tiene exactamente una factura del mismo día
     # y cada factura candidata tiene exactamente un cargo del mismo día, la asignación uno a uno es única.
     clusters = {}
@@ -305,6 +361,46 @@ def match_statement(details, appfolio, *, period, exclude_lines=(), exclude_prov
                 results[d['provenance_hash']] = dict(status='COMPENSATED', pair=pair,
                     evidence=dict(purchase_row=buys[0]['row_number'], credit_row=credit['row_number'], amount_cents=buys[0]['amount_cents'],
                                   days=(_d(credit['date']) - _d(buys[0]['date'])).days))
+    # Compra y crédito registrados por el neto: devolución y recompra del mismo proveedor cuyo neto es una
+    # factura o una línea de distribución sin usar. Sólo se vincula si la combinación es única.
+    open_tx = [d for d in pending if d['provenance_hash'] not in results and d['provenance_hash'] not in deferred]
+    net_hits = []
+    for credit in [d for d in open_tx if d['amount_cents'] < 0]:
+        for buy in open_tx:
+            if buy['amount_cents'] <= 0 or normalize_vendor(buy['vendor_name']) != normalize_vendor(credit['vendor_name']):
+                continue
+            if credit['date'] != buy['date']:
+                continue  # devolución y recompra del mismo día
+            net = buy['amount_cents'] + credit['amount_cents']
+            if net <= 0:
+                continue
+            for doc in docs:
+                how = vendor_compatible(buy, doc['vendor'])
+                gap = (_d(doc['bill_date']) - _d(buy['date'])).days
+                if not how or abs(gap) > MAX_DATE_GAP:
+                    continue
+                units = [(doc['lines'], doc['amount_cents'])]
+                if doc['kind'] == 'distribution':
+                    units += [((i['line'],), i['amount_cents']) for i in doc['line_items']]
+                for lines, amount in units:
+                    if amount == net and not used.intersection(lines):
+                        net_hits.append((credit, buy, doc, lines, gap, how))
+    # Una misma línea puede figurar como factura suelta y como línea de su distribución: se cuenta una vez.
+    unique_hits = {}
+    for hit in net_hits:
+        unique_hits.setdefault((hit[0]['provenance_hash'], hit[1]['provenance_hash'], hit[3]), hit)
+    net_hits = list(unique_hits.values())
+    for credit, buy, doc, lines, gap, how in net_hits:
+        same = [h for h in net_hits if h[0] is credit or h[1] is buy or h[3] == lines]
+        if len(same) != 1 or used.intersection(lines):
+            continue
+        used.update(lines)
+        document = dict(_candidate(doc, lines, buy['amount_cents'] + credit['amount_cents'], gap, how,
+                                   subset=doc['kind'] == 'distribution' and len(lines) < len(doc['lines'])),
+                        members=[buy['provenance_hash'], credit['provenance_hash']])
+        for d in (buy, credit):
+            results[d['provenance_hash']] = dict(status='MATCHED', method='net_purchase_credit', document=document,
+                                                 resolution='purchase_and_credit_recorded_net', discarded_alternatives=[])
     for ph, cs in deferred.items():
         results.setdefault(ph, dict(status='AMBIGUOUS', reason='MULTIPLE_DISTRIBUTION_SUBSETS', candidates=cs))
     # Evidencia fuera de la ventana de fechas: mismo proveedor e importe exacto, sin vincular automáticamente.

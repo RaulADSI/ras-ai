@@ -5,8 +5,9 @@ Pasos separados; ninguno dispara el siguiente:
       Envía sólo a accounting@rentify.live (asunto «PRUEBA Rentify»).
   python -m scripts.review.enviar_solicitud_amex --verificar-prueba --remitente "<From observado>" --responder-a "<Reply-To observado>"
       Registra lo observado en el buzón de accounting. Sólo marca la prueba VERIFIED si ambos son accounting@rentify.live.
-  python -m scripts.review.enviar_solicitud_amex --enviar
-      Exige una prueba VERIFIED. Envía a ricky@rentify.live la solicitud vigente (v4 en Excel, sólo partidas pendientes).
+  python -m scripts.review.enviar_solicitud_amex --enviar [--solicitud audit/solicitudes/<inicio>_<fin>] [--nota "..."]
+      Exige una prueba VERIFIED. Envía al destinatario de la solicitud (por defecto la última generada) su Excel
+      de partidas pendientes. --nota agrega una primera línea al correo.
 
 El token se lee de --token, RENTIFY_GMAIL_TOKEN_FILE o %LOCALAPPDATA%\\Rentify\\secrets\\review-gmail-send-token.json;
 nunca se imprime ni se registra.
@@ -25,12 +26,10 @@ from scripts.review.gmail import gmail_sender
 
 ROOT = Path(__file__).resolve().parents[2]
 SENDER = 'accounting@rentify.live'
-RECIPIENT = 'ricky@rentify.live'
-REQUEST = ROOT / 'audit' / 'amex_oct2026_20261125' / 'solicitudes' / 'v4'
-LOG = ROOT / 'audit' / 'amex_oct2026_20261125' / 'solicitudes' / 'envios_programaticos.json'
+SOLICITUDES = ROOT / 'audit' / 'solicitudes'
+LOG = SOLICITUDES / 'envios.json'
 # Token de sólo envío fuera de OneDrive y fuera del repositorio.
 DEFAULT_TOKEN = Path(os.environ.get('LOCALAPPDATA', Path.home())) / 'Rentify' / 'secrets' / 'review-gmail-send-token.json'
-NOTE = 'Please reply to this email; disregard the earlier one sent from a personal address.'
 
 
 def _now():
@@ -123,30 +122,62 @@ def verificar(observed_from, observed_reply_to):
     return last
 
 
-def _attachments(manifest):
+def latest_request():
+    folders = sorted(p.parent for p in SOLICITUDES.glob('*/listado_solicitudes.json'))
+    if not folders:
+        raise SystemExit('No hay solicitudes generadas en audit/solicitudes (python -m scripts.review.solicitud_amex).')
+    return folders[-1]
+
+
+def _fmt_date(iso):
+    y, m, d = iso.split('-')
+    return f'{m}/{d}/{y}'
+
+
+def _attachments(manifest, folder):
     files = {}
     for name, expected in (manifest.get('_files_sha256') or manifest['_csv_sha256']).items():
-        data = (REQUEST / name).read_bytes()
+        data = (folder / name).read_bytes()
         if hashlib.sha256(data).hexdigest() != expected:
             raise SystemExit(f'{name} cambió después de generar la solicitud; no se envía.')
         files[name] = data
     return files
 
 
-def enviar(sender_factory, retry=False):
+def resumen(manifest, folder):
+    """Lo que se va a enviar, para confirmarlo antes del envío."""
+    groups = [(h, g) for h, g in manifest.items() if not h.startswith('_')]
+    start, end = manifest.get('_statement_period', ['?', '?'])
+    lines = [f'Solicitud:     {manifest["_request_id"]}  ({folder})',
+             f'Statement:     {start} a {end}',
+             f'Para:          {manifest.get("_recipient", "ricky@rentify.live")}  (desde {SENDER})']
+    lines += [f'  {h.title():<20} {g["count"]:>4} partidas   USD {g["total_cents"] / 100:>12,.2f}' for h, g in groups]
+    lines += [f'  {"Total":<20} {sum(g["count"] for _, g in groups):>4} partidas   USD {sum(g["total_cents"] for _, g in groups) / 100:>12,.2f}',
+              f'Adjunto:       {", ".join(manifest.get("_files_sha256") or manifest.get("_csv_sha256", {}))}']
+    return '\n'.join(lines)
+
+
+def enviar(sender_factory, retry=False, folder=None, note='', confirm=None):
     entries = _log()
     test = _last(entries, 'prueba')
     if not test or test.get('verification') != 'VERIFIED':
         raise SystemExit('Primero debe enviarse y verificarse la prueba (--prueba y --verificar-prueba).')
-    manifest = json.loads((REQUEST / 'listado_solicitudes.json').read_text(encoding='utf-8'))
+    folder = Path(folder) if folder else latest_request()
+    manifest = json.loads((folder / 'listado_solicitudes.json').read_text(encoding='utf-8'))
+    recipient = manifest['_recipient']
+    start, end = manifest['_statement_period']
+    period = f'{_fmt_date(start)} – {_fmt_date(end)}'
+    if confirm is not None and not confirm(resumen(manifest, folder)):
+        raise SystemExit('Envío cancelado; no se envió nada.')
     kind = f'solicitud:{manifest["_request_id"]}'
-    if any(e['kind'] == kind and e['status'] == 'SENT' for e in entries):
-        raise SystemExit('Esta solicitud ya se envió; no se repite.')
+    if any(e['kind'].startswith('solicitud:') and e['status'] == 'SENT'
+           and (e['kind'] == kind or e.get('statement_period') == [start, end]) for e in entries):
+        raise SystemExit(f'Ya se envió una solicitud para el statement {start} – {end}; no se repite.')
     _guard_uncertain(entries, kind, retry)
     groups = [(h, g) for h, g in manifest.items() if not h.startswith('_')]
     total_n, total = sum(g['count'] for _, g in groups), sum(g['total_cents'] for _, g in groups)
-    lines = [NOTE, '', 'Hi Richard,', '',
-             'We are closing the AMEX reconciliation for the statement 09/09/2026 – 10/16/2026. The charges in the attached '
+    lines = ([note, ''] if note else []) + ['Hi Richard,', '',
+             f'We are closing the AMEX reconciliation for the statement {period}. The charges in the attached '
              'files are not yet recorded in AppFolio; charges already recorded are not included. As usual, you also answer '
              "for the charges on Armando Armas' card.", '', 'Card member - Charges - Amount (USD)']
     lines += [f'{h.title()} - {g["count"]} - {g["total_cents"] / 100:,.2f}' for h, g in groups]
@@ -161,10 +192,10 @@ def enviar(sender_factory, retry=False):
               "- Leave a row blank if you don't know yet; it stays pending.", '',
               'Your answers are reviewed by accounting before anything is recorded in AppFolio.', '', 'Thank you,', 'Accounting']
     m = EmailMessage()
-    m['From'], m['To'], m['Reply-To'] = SENDER, RECIPIENT, SENDER
-    m['Subject'] = f'AMEX 09/09–10/16/2026: {total_n} charges need property (USD {total / 100:,.2f})'
+    m['From'], m['To'], m['Reply-To'] = SENDER, recipient, SENDER
+    m['Subject'] = f'AMEX {period}: {total_n} charges need property (USD {total / 100:,.2f})'
     m.set_content('\n'.join(lines))
-    files = _attachments(manifest)
+    files = _attachments(manifest, folder)
     for name, data in files.items():
         if name.endswith('.xlsx'):
             m.add_attachment(data, maintype='application', subtype='vnd.openxmlformats-officedocument.spreadsheetml.sheet', filename=name)
@@ -172,7 +203,8 @@ def enviar(sender_factory, retry=False):
             m.add_attachment(data, maintype='text', subtype='csv', filename=name)
     hashes = {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
     entry = _send(entries, kind, m, hashes, sender_factory)
-    entry.update(request_id=manifest['_request_id'], verified_test=test['message_id_header'],
+    entry.update(request_id=manifest['_request_id'], statement_period=[start, end], folder=str(folder.relative_to(ROOT)) if folder.is_relative_to(ROOT) else str(folder),
+                 verified_test=test['message_id_header'],
                  groups={h: dict(count=g['count'], total_cents=g['total_cents']) for h, g in groups}); _save(entries)
     return entry
 
@@ -187,6 +219,9 @@ def main():
     parser.add_argument('--responder-a', help='Reply-To observado en el correo de prueba recibido')
     parser.add_argument('--token', help='Archivo del token de envío (por defecto RENTIFY_GMAIL_TOKEN_FILE)')
     parser.add_argument('--reintentar-incierto', action='store_true')
+    parser.add_argument('--solicitud', help='Carpeta de la solicitud (por defecto la última en audit/solicitudes)')
+    parser.add_argument('--nota', default='', help='Primera línea opcional del correo')
+    parser.add_argument('--si', action='store_true', help='Envía sin pedir confirmación (el resumen se muestra igual)')
     args = parser.parse_args()
     token = args.token or os.environ.get('RENTIFY_GMAIL_TOKEN_FILE') or str(DEFAULT_TOKEN)
     factory = lambda: gmail_sender(token)
@@ -197,7 +232,12 @@ def main():
             parser.error('--verificar-prueba requiere --remitente y --responder-a')
         out = verificar(args.remitente, args.responder_a)
     else:
-        out = enviar(factory, args.reintentar_incierto)
+        def confirm(text):
+            print(text)
+            if args.si:
+                return True
+            return input('\nEscriba ENVIAR para confirmar: ').strip() == 'ENVIAR'
+        out = enviar(factory, args.reintentar_incierto, args.solicitud, args.nota, confirm)
     print(json.dumps({k: v for k, v in out.items() if k != 'attachments'} | {'attachments': list(out.get('attachments', {}))},
                      indent=2, ensure_ascii=False))
 

@@ -1,5 +1,45 @@
 # Ejecución manual AMEX
 
+## Procedimiento mensual
+
+Un statement, un lote y un único bulk final. Se ejecuta desde Git Bash en la carpeta del proyecto.
+
+1. **Insumos.** Descargar el statement (`python scripts/fetch_emails.py` lo trae de accounting@rentify.live) y
+   exportar de AppFolio el Vendor Ledger, guardándolo con la fecha en el nombre, sin reemplazar el anterior.
+   Rango del export: desde unos 30 días antes del inicio del statement hasta el día del export, con facturas
+   pagadas y sin pagar. Un rango que termina con el statement deja fuera lo registrado o pagado después.
+
+   **Regla de registro en AppFolio:** todo cargo de la tarjeta se registra con la fecha del cargo en el
+   statement como Invoice Date y Posting Date, aunque se cargue o se pague después. Una factura con otra
+   fecha no concilia y además lleva el gasto a otro período.
+2. **Conciliar.**
+   `python run_pipeline.py --statement "<statement.csv>" --ledger "<vendor_ledger_AAAAMMDD.csv>"`
+   Revisar `audit/conciliacion_amex_<inicio>_<fin>.xlsx`: el control de cuadre debe ser cero; los hallazgos
+   (importe distinto, otro proveedor) se revisan con data entry. No se genera CSV.
+3. **Solicitar a los titulares.**
+   `python -m scripts.review.solicitud_amex` crea el Excel con las partidas pendientes.
+   `python -m scripts.review.enviar_solicitud_amex --enviar` muestra período, destinatario, partidas por
+   titular y total, y pide escribir ENVIAR. Por regla va a Richard, que responde también por Armando.
+   Un statement se solicita una sola vez.
+4. **Recibir respuestas, en una o varias olas.**
+   `python -m scripts.review.recibir_respuesta_amex` descarga lo que llegó; luego el `intake` que muestra.
+   Richard puede devolver el mismo Excel varias veces: cada vez entran sólo las filas nuevas o cambiadas.
+5. **Revisión contable.**
+   `python -m scripts.amex_cardholder_responses review`, después `approve <ID>... --by "<nombre>"` con
+   `--gl` cuando falte el GL y `--property` si el destino no es válido; `reject` para descartar.
+   La respuesta del titular no es una aprobación.
+6. **Reprocesar** con el mismo comando del paso 2, las veces que haga falta. Las partidas aprobadas pasan a
+   «Listo para importar»; todavía no se genera CSV.
+7. **Cerrar el lote** cuando contabilidad lo da por terminado:
+   `python run_pipeline.py --statement "<statement.csv>" --ledger "<vendor ledger>" --bulk-final`
+   Genera el único CSV de bulk del statement en `data/clean/`. Después del cierre el statement ya no se
+   reprocesa; lo que siga pendiente se resuelve directamente en AppFolio.
+8. **Importar en AppFolio** el CSV del paso 7, manualmente. Exportado no es importado: el CSV se conserva
+   para recuperarlo, sin volver a crear el gasto.
+9. **Verificar.** Exportar de nuevo el Vendor Ledger y comprobar que cada línea del CSV del paso 7 aparece en
+   AppFolio (propiedad, proveedor, importe y fecha). Hasta tener esa evidencia, las partidas siguen como
+   exportadas, no importadas. Por ahora esta comprobación es manual.
+
 Las partidas pendientes se resuelven con una solicitud en Excel a los titulares, enviada desde
 accounting@rentify.live; sus respuestas pasan por revisión contable antes de aplicarse.
 Ese ciclo (envío, recepción, revisión y credenciales Gmail) está en [scripts/review/README.md](scripts/review/README.md).

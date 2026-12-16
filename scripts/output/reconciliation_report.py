@@ -11,6 +11,7 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
+UNPAID_LABEL = 'Registrado en AppFolio, sin pago Amex'
 STATE_LABELS = {
     'MATCHED_EXISTING': 'Registrado en AppFolio',
     'READY_TO_IMPORT': 'Listo para importar',
@@ -105,6 +106,9 @@ def build_reconciliation_report(plan, contexts, report, db, statement_path, outp
             holder_names.append(holder)
         m = matches.get(d['provenance_hash'], {})
         state = d.get('eligibility_state', '')
+        label = STATE_LABELS.get(state, state)
+        if state == 'MATCHED_EXISTING' and (m.get('appfolio_unpaid_cents') or 0) > 0:
+            label = UNPAID_LABEL  # la factura existe pero el cargo de la tarjeta no se aplicó como pago
         st = status.get(d['row_number'], '')
         if not has_status:
             contrast = ''
@@ -119,7 +123,7 @@ def build_reconciliation_report(plan, contexts, report, db, statement_path, outp
             finding_rows.append((d, f))
         detail.append([d['row_number'], d['date'], holder, d['merchant_original'], d['amount_cents'] / 100,
                        d.get('vendor_name'), d.get('property_resolved'), d.get('gl_account'), st,
-                       STATE_LABELS.get(state, state), m.get('method'), m.get('vendor_original'), m.get('reference'),
+                       label, m.get('method'), m.get('vendor_original'), m.get('reference'),
                        m.get('bill_date'), (m['document_amount_cents'] / 100) if m.get('document_amount_cents') is not None else None,
                        m.get('date_gap_days'), m.get('resolution'), '; '.join(reasons.get(d['provenance_hash'], [])), contrast,
                        len(found) or None])
@@ -144,7 +148,7 @@ def build_reconciliation_report(plan, contexts, report, db, statement_path, outp
     r0 = 3 + len(info) + 1
     summary.cell(row=r0, column=1, value='Estado'); summary.cell(row=r0, column=2, value='Transacciones'); summary.cell(row=r0, column=3, value='Importe')
     _style_header(summary, r0, 3)
-    labels = list(STATE_LABELS.values())
+    labels = [STATE_LABELS['MATCHED_EXISTING'], UNPAID_LABEL] + [v for k, v in STATE_LABELS.items() if k != 'MATCHED_EXISTING']
     for n, label in enumerate(labels, r0 + 1):
         summary.cell(row=n, column=1, value=label)
         summary.cell(row=n, column=2, value=f'=COUNTIFS({rng("J")},A{n})')

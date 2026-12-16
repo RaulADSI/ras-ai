@@ -45,7 +45,7 @@ def _precheck(source_path, confirmations, history, period, pending=None, ledger_
         apply_decisions(confirmations,plan,app['invoices'],scratch,lookup_vendor_alias,period=period)
 
 
-def _execute(root, source_path, confirmations, fingerprint, *, history=None, period=None, pending=None, matched_elsewhere=(), ledger_path=None):
+def _execute(root, source_path, confirmations, fingerprint, *, history=None, period=None, pending=None, matched_elsewhere=(), ledger_path=None, final_bulk=False):
     from scripts.ingestion.legacy_business_adapter import apply_legacy_business_rules
     from scripts.rules_manager import RulesManager
     raw=read_annotated_amex_csv(source_path,account_ref='AMEX',currency='USD')
@@ -83,7 +83,7 @@ def _execute(root, source_path, confirmations, fingerprint, *, history=None, per
                 if inv['reference']==x['invoice']['reference'] and inv['amount_cents']==x['invoice']['amount_cents']:
                     exclude_lines.update(inv['source_lines'])
     report=run_pipeline_simulation(root/'ledger.db',plan['records'],app['invoices']+app['other_accounts'],classes,root/'inbox',root/'processed',root/'failed',root/'exports',approved_business_plans=[d for d in plan['details'] if d['property_hint'] in hints]+assignments,confirmed_provenance={a['provenance_hash'] for a in assignments},
-        statement_details=plan['details'],appfolio=app,statement_period=period,exclude_provenance=exclude_provenance,exclude_lines=exclude_lines,exclude_documents=matched_elsewhere,require_confirmed_match=True)
+        statement_details=plan['details'],appfolio=app,statement_period=period,exclude_provenance=exclude_provenance,exclude_lines=exclude_lines,exclude_documents=matched_elsewhere,require_confirmed_match=True,generate_bulk=final_bulk)
     c=connect(root/'ledger.db')
     report['totals_by_state']={state:amount for state,amount in c.execute('SELECT eligibility_state,SUM(amount_cents) FROM allocations GROUP BY eligibility_state')}
     report['matches']=[json.loads(r[0]) for r in c.execute('SELECT match_details_json FROM invoice_matches')]
@@ -142,6 +142,7 @@ def _publish(report, root):
         os.replace(temporary, destination)
         outputs[name] = str(destination.resolve())
     report['outputs'] = outputs
+    report['run_root'] = str(Path(root).resolve())  # carpeta de la corrida: la usa la solicitud a titulares
     temporary = AUDIT_DIR/'manual_pipeline_report.tmp'
     temporary.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding='utf-8')
     os.replace(temporary, AUDIT_DIR/'manual_pipeline_report.json')
@@ -171,7 +172,8 @@ def select_ledger(ledger_path=None):
     return Path(path)
 
 
-def run_approved_pipeline(state_dir=None, *, statement_path=None, ledger_path=None):
+def run_approved_pipeline(state_dir=None, *, statement_path=None, ledger_path=None, final_bulk=False):
+    """Concilia y aplica decisiones aprobadas. Sólo con final_bulk genera el CSV único del statement."""
     sources = [select_statement(statement_path)]
     ledger = select_ledger(ledger_path)
     decisions = MASTER_DIR/'confirmed_amex_decisions.v2.json'
@@ -180,6 +182,8 @@ def run_approved_pipeline(state_dir=None, *, statement_path=None, ledger_path=No
     for path in inputs:
         digest.update(path.name.encode())
         digest.update(hashlib.sha256(path.read_bytes()).digest())
+    if final_bulk:
+        digest.update(b'final_bulk')  # el cierre del lote es una corrida distinta de la conciliación previa
     fingerprint = digest.hexdigest()
     confirmations = load_decisions(decisions)
     state_dir = Path(state_dir or os.environ.get('RENTIFY_STATE_DIR') or
@@ -230,7 +234,7 @@ def run_approved_pipeline(state_dir=None, *, statement_path=None, ledger_path=No
             period=period, root=root, state_dir=state_dir)
         registry.execute('COMMIT')
         registry.execute('BEGIN IMMEDIATE')
-        report = _execute(root, sources[0], confirmations, fingerprint, history=history, period=period, pending=pending, matched_elsewhere=matched_elsewhere, ledger_path=ledger)
+        report = _execute(root, sources[0], confirmations, fingerprint, history=history, period=period, pending=pending, matched_elsewhere=matched_elsewhere, ledger_path=ledger, final_bulk=final_bulk)
         report['execution_mode'] = 'approved_manual_amex'
         report['simulation'] = False
         report['input_files'] = [{'path':str(p), 'sha256':hashlib.sha256(p.read_bytes()).hexdigest()} for p in inputs]

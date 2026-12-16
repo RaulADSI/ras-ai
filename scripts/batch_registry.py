@@ -141,10 +141,12 @@ def sync_legacy_runs(conn):
 
 
 def check_reuse(conn, fingerprint):
-    row = conn.execute('SELECT status FROM statement_batches WHERE fingerprint=?', (fingerprint,)).fetchone()
+    row = conn.execute('SELECT status, closed_reason FROM statement_batches WHERE fingerprint=?', (fingerprint,)).fetchone()
     if row and row[0] == 'ARCHIVED':
         raise BatchBlocked(f'Este statement ya fue procesado y archivado (lote {fingerprint[:12]}). '
                            'No se generan de nuevo sus facturas; el historial está en history/.')
+    if row and row[0] == 'FAILED' and (row[1] or '').startswith('reemplazado'):
+        raise BatchBlocked(f'Este resultado fue reemplazado: {row[1]}. Consulte el lote vigente del statement.')
 
 
 def check_new_statement(conn, *, fingerprint, statement_sha256, period):

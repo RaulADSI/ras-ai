@@ -55,6 +55,14 @@ def _apply_statement_match(ledger, conn, details, appfolio, period, exclude_prov
         provenance = conn.execute('SELECT provenance_hash FROM transactions WHERE id=?', (allocation['transaction_id'],)).fetchone()[0]
         pending.setdefault(provenance, []).append(allocation)
     rows = {d['provenance_hash']: d['row_number'] for d in details}
+    # Pago por línea de AppFolio: una factura vinculada pero sin pagar no está conciliada con la tarjeta.
+    payment = {}
+    for inv in appfolio['invoices']:
+        if len(inv['source_lines']) == 1:
+            payment[inv['source_lines'][0]] = (inv.get('paid_cents', 0) or 0, inv.get('unpaid_cents', 0) or 0)
+    for pool in appfolio.get('unreferenced_distribution_pools', []):
+        for item in pool['line_items']:
+            payment[item['line']] = (item.get('paid_cents', 0) or 0, item.get('unpaid_cents', 0) or 0)
     handled, summary = set(), {}
     for provenance, result in results.items():
         allocations = pending.get(provenance, [])
@@ -71,7 +79,9 @@ def _apply_statement_match(ledger, conn, details, appfolio, period, exclude_prov
                     source_file_hash=doc['source_file_hash'], date_gap_days=doc['date_gap_days'], vendor_rule=doc['vendor_rule'],
                     group_members=[rows.get(m) for m in doc.get('members', [])],
                     resolution=result.get('resolution'), discarded_alternatives=[dict(doc_id=a['doc_id'], kind=a['kind'], bill_date=a['bill_date'], lines=list(a['lines'])) for a in result.get('discarded_alternatives', [])],
-                    amount_cents=allocation['amount_cents']))
+                    amount_cents=allocation['amount_cents'],
+                    appfolio_paid_cents=sum(payment.get(line, (0, 0))[0] for line in doc['lines']),
+                    appfolio_unpaid_cents=sum(payment.get(line, (0, 0))[1] for line in doc['lines'])))
             else:
                 if status == 'NO_MATCH':
                     continue
@@ -93,7 +103,8 @@ def run_pipeline_simulation(db_path, raw_records, invoices, classification_rules
                             inbox_dir, processed_dir, failed_dir, export_dir,
                             *, reconciliation_blockers=None, approved_business_plans=None,
                             statement_details=None, appfolio=None, statement_period=None, confirmed_provenance=(),
-                            exclude_provenance=(), exclude_lines=(), exclude_documents=(), require_confirmed_match=False):
+                            exclude_provenance=(), exclude_lines=(), exclude_documents=(), require_confirmed_match=False,
+                            generate_bulk=True):
     db_path = Path(db_path).resolve()
     root = db_path.parent
     production = DATA_DIR.resolve()
@@ -172,7 +183,8 @@ def run_pipeline_simulation(db_path, raw_records, invoices, classification_rules
         for batch_id in reserved:
             path = publish_reserved_batch(ledger, batch_id, directories[3])
             report['export']['batches'].append(dict(batch_id=batch_id, file_path=str(path), recovered=True, items=len(ledger.get_snapshot(batch_id))))
-        batch_id, snapshot = ledger.reserve_batch()
+        # Sin bulk final las partidas aprobadas quedan READY_TO_IMPORT; no se reserva ni se crea CSV.
+        batch_id, snapshot = ledger.reserve_batch() if generate_bulk else (None, None)
         if batch_id:
             path = publish_reserved_batch(ledger, batch_id, directories[3])
             report['export']['batches'].append(dict(batch_id=batch_id, file_path=str(path), recovered=False, items=len(snapshot)))
