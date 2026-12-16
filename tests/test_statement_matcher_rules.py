@@ -38,3 +38,13 @@ def test_same_day_return_and_repurchase_recorded_net():
     details[0]['date'] = '2026-09-29'
     results, _ = match_statement(details, app, period=('2026-09-09', '2026-10-16'))
     assert results[details[1]['provenance_hash']]['status'] != 'MATCHED'
+
+
+def test_equal_count_same_day_charges_and_credits_compensate():
+    app = dict(invoices=[], unreferenced_distribution_pools=[])
+    details = [_detail(180, '2026-10-21', -20000, 'LRC'), _detail(181, '2026-10-21', -20000, 'LRC'),
+               _detail(184, '2026-10-21', 20000, 'LRC'), _detail(185, '2026-10-21', 20000, 'LRC'),
+               _detail(186, '2026-10-21', 20000, 'Other')]
+    results, _ = match_statement(details, app, period=('2026-10-15', '2026-11-15'))
+    status = {d['row_number']: results[d['provenance_hash']]['status'] for d in details}
+    assert status == {180: 'COMPENSATED', 181: 'COMPENSATED', 184: 'COMPENSATED', 185: 'COMPENSATED', 186: 'NO_MATCH'}

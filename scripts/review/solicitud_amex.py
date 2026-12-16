@@ -39,9 +39,32 @@ def load_menu(path=MENU, directory=None):
     return options, directory_sha
 
 
+# Sólo lo que el titular puede resolver: falta clasificar o no hay factura. Lo compensado (cargo y devolución
+# que se anulan) y lo ambiguo contra facturas existentes lo resuelve contabilidad, no se le pregunta al titular.
+CARDHOLDER_REASONS = {'INCOMPLETE_CLASSIFICATION', 'LOW_CLASSIFICATION_CONFIDENCE', 'NO_APPFOLIO_MATCH'}
+
+
+def _reasons(root):
+    import sqlite3
+    db = Path(root) / 'ledger.db'
+    if not db.exists():
+        return None
+    conn = sqlite3.connect(f'file:{db}?mode=ro', uri=True)
+    try:
+        out = {}
+        for prov, reason in conn.execute('''SELECT t.provenance_hash, e.reason FROM exceptions e
+                JOIN allocations a ON a.id=e.allocation_id JOIN transactions t ON t.id=a.transaction_id
+                WHERE e.status='PENDING' '''):
+            out.setdefault(prov, set()).add(reason)
+        return out
+    finally:
+        conn.close()
+
+
 def pending_items(report):
-    """Partidas en revisión de la corrida, con su titular según el statement."""
+    """Partidas en revisión de la corrida que debe resolver el titular, con su titular según el statement."""
     root = Path(report['run_root'])
+    reasons = _reasons(root)
     plan = json.loads((root / 'business_plan.json').read_text(encoding='utf-8'))
     statement = Path(report['input_files'][0]['path'])
     if hashlib.sha256(statement.read_bytes()).hexdigest() != report['input_files'][0]['sha256']:
@@ -51,6 +74,8 @@ def pending_items(report):
     groups = {}
     for d in plan['details']:
         if d.get('eligibility_state') != 'REVIEW_REQUIRED':
+            continue
+        if reasons is not None and not (reasons.get(d['provenance_hash'], set()) & CARDHOLDER_REASONS):
             continue
         holder = holders.get(d['provenance_hash']) or 'SIN TITULAR'
         needs_gl = 'DEFAULT_GL' in d['flags'] or 'LOW_VENDOR_CONFIDENCE' in d['flags']

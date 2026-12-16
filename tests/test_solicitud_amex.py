@@ -71,3 +71,19 @@ def test_statement_already_requested_under_other_id_blocks_regeneration(tmp_path
                                                             statement_period=['2026-10-17', '2026-11-16'])]))
     with pytest.raises(SystemExit, match='Ya se envió'):
         sol.generate(_run(tmp_path), menu=tmp_path / 'unused.json', directory=_directory(tmp_path))
+
+
+def test_request_leaves_out_items_the_cardholder_cannot_resolve(tmp_path, monkeypatch):
+    import sqlite3
+    monkeypatch.setattr(sol, 'SOLICITUDES', tmp_path / 'solicitudes'); monkeypatch.setattr(sol, 'SENT_LOG', tmp_path / 'envios.json')
+    report = json.loads(_run(tmp_path).read_text(encoding='utf-8'))
+    plan = json.loads((tmp_path / 'run' / 'business_plan.json').read_text(encoding='utf-8'))
+    db = sqlite3.connect(tmp_path / 'run' / 'ledger.db')
+    db.executescript("CREATE TABLE transactions(id INTEGER, provenance_hash TEXT); CREATE TABLE allocations(id INTEGER, transaction_id INTEGER);"
+                     "CREATE TABLE exceptions(allocation_id INTEGER, status TEXT, reason TEXT);")
+    for n, (d, reason) in enumerate(zip(plan['details'][:2], ['INCOMPLETE_CLASSIFICATION', 'COMPENSATED_PURCHASE_CREDIT']), 1):
+        db.execute('INSERT INTO transactions VALUES (?,?)', (n, d['provenance_hash'])); db.execute('INSERT INTO allocations VALUES (?,?)', (n, n))
+        db.execute("INSERT INTO exceptions VALUES (?, 'PENDING', ?)", (n, reason))
+    db.commit(); db.close()
+    groups = sol.pending_items(report)
+    assert {h: g['count'] for h, g in groups.items()} == {'RICHARD LIBUTTI': 1}

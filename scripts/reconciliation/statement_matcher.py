@@ -361,6 +361,23 @@ def match_statement(details, appfolio, *, period, exclude_lines=(), exclude_prov
                 results[d['provenance_hash']] = dict(status='COMPENSATED', pair=pair,
                     evidence=dict(purchase_row=buys[0]['row_number'], credit_row=credit['row_number'], amount_cents=buys[0]['amount_cents'],
                                   days=(_d(credit['date']) - _d(buys[0]['date'])).days))
+    # Cargos y créditos idénticos del mismo día y comercio, en igual cantidad (p. ej. depósitos devueltos):
+    # se compensan por pares; cuál par es cuál no cambia el resultado.
+    groups = {}
+    for d in open_tx:
+        if d['provenance_hash'] not in results:
+            groups.setdefault((normalize_vendor(d['vendor_name']), d['date'], abs(d['amount_cents'])), []).append(d)
+    for (vendor, date, amount), members in groups.items():
+        buys = sorted([d for d in members if d['amount_cents'] > 0], key=lambda d: d['row_number'])
+        credits_ = sorted([d for d in members if d['amount_cents'] < 0], key=lambda d: d['row_number'])
+        if len(buys) < 2 or len(buys) != len(credits_):
+            continue
+        for buy, credit in zip(buys, credits_):
+            pair = sorted([buy['provenance_hash'], credit['provenance_hash']])
+            for d in (buy, credit):
+                results[d['provenance_hash']] = dict(status='COMPENSATED', pair=pair,
+                    evidence=dict(purchase_row=buy['row_number'], credit_row=credit['row_number'], amount_cents=buy['amount_cents'],
+                                  days=0, rule='same_day_equal_count'))
     # Compra y crédito registrados por el neto: devolución y recompra del mismo proveedor cuyo neto es una
     # factura o una línea de distribución sin usar. Sólo se vincula si la combinación es única.
     open_tx = [d for d in pending if d['provenance_hash'] not in results and d['provenance_hash'] not in deferred]
