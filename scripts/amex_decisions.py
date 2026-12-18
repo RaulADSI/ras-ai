@@ -8,6 +8,7 @@ no existe exactamente una vez en el Vendor Ledger, el pipeline se detiene.
 """
 import csv
 import json
+import re
 from pathlib import Path
 
 SCHEMA_VERSION = 2
@@ -175,6 +176,16 @@ def appfolio_conflict(detail, invoices, property_code):
             and (i.get('bill_date') or i['date']) == detail['date'] and property_code in i['properties']]
 
 
+def _other_statement(d, period):
+    """Una respuesta del titular pertenece al statement de su solicitud. Los statements se traslapan
+    unos días, así que la fecha sola no basta para saber a cuál corresponde."""
+    m = re.fullmatch(r'amex-(\d{4})(\d{2})(\d{2})_(\d{4})(\d{2})(\d{2})', (d.get('evidence') or {}).get('request_id', ''))
+    if not m:
+        return False
+    g = m.groups()
+    return ('-'.join(g[:3]), '-'.join(g[3:])) != (str(period[0]), str(period[1]))
+
+
 def apply_decisions(data, plan, invoices, root, lookup_vendor_alias, period=None):
     """Escribe los CSV de inbox y new_vendors_required.csv.
 
@@ -187,7 +198,7 @@ def apply_decisions(data, plan, invoices, root, lookup_vendor_alias, period=None
     new_vendor_rows, applied, skipped = [], [], []
     for d in data['decisions']:
         match = d['match']
-        if period and not (period[0] <= match['date'] <= period[1]):
+        if period and (not (period[0] <= match['date'] <= period[1]) or _other_statement(d, period)):
             skipped.append(dict(decision_id=d['decision_id'], date=match['date'], reason='NOT_IN_STATEMENT'))
             continue
         status = _approval_status(d)

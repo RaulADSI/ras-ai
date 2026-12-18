@@ -143,3 +143,15 @@ def test_decision_inside_period_with_missing_transaction_still_blocks(root):
     data = load_decisions(_write(root, _doc([_link(provenance_hash='c' * 64)])))
     with pytest.raises(DecisionError, match='no está en el archivo actual'):
         apply_decisions(data, _plan(), INVOICES, root, lambda m: None, period=('2026-08-01', '2026-08-31'))
+
+
+def test_cardholder_decision_from_overlapping_statement_is_skipped(root):
+    # Statements traslapados: la fecha cae en este período, pero la respuesta es de la solicitud de otro statement.
+    other = _link(provenance_hash='c' * 64, evidence={'request_id': 'amex-20260809_20260915'})
+    data = load_decisions(_write(root, _doc([other])))
+    applied, skipped = apply_decisions(data, _plan(), INVOICES, root, lambda m: None, period=('2026-08-01', '2026-08-31'))
+    assert applied == [] and skipped[0]['reason'] == 'NOT_IN_STATEMENT'
+    same = _link(provenance_hash='c' * 64, evidence={'request_id': 'amex-20260801_20260831'})
+    with pytest.raises(DecisionError, match='no está en el archivo actual'):
+        apply_decisions(load_decisions(_write(root, _doc([same]))), _plan(), INVOICES, root, lambda m: None,
+                        period=('2026-08-01', '2026-08-31'))
