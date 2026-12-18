@@ -48,7 +48,7 @@ def test_generates_request_with_only_pending_items_and_menu(tmp_path, monkeypatc
     assert out['groups'] == {'RICHARD LIBUTTI': dict(count=1, total_cents=10000), 'ARMANDO ARMAS': dict(count=1, total_cents=3000)}
     folder = tmp_path / 'solicitudes' / '20261017_20261116'
     wb = load_workbook(folder / out['file'])
-    assert wb['Charges'].max_row == 3 and wb['Charges'].data_validations.dataValidation[0].formula1 == '=Properties!$A$2:$A$3'
+    assert wb['Charges'].max_row == 3 and wb['Charges'].data_validations.dataValidation[0].formula1 == 'Properties!$A$2:$A$3'
     manifest = folder / 'listado_solicitudes.json'
     ws = wb['Charges']; ws['G2'] = 'Cast Capital – ALL BUILDINGS'; filled = tmp_path / 'resp.xlsx'; wb.save(filled)
     parsed = parse_response(filled.read_bytes(), manifest, _directory(tmp_path))

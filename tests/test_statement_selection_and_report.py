@@ -105,3 +105,25 @@ def test_report_flags_linked_but_unpaid_appfolio_bill(tmp_path):
     build_reconciliation_report(plan, [dict(provenance_hash='h1', account_holder='ANA')], {}, db, statement, tmp_path / 'r.xlsx')
     row = list(load_workbook(tmp_path / 'r.xlsx')['Detalle'].iter_rows(min_row=2, values_only=True))[0]
     assert row[9] == 'Registrado en AppFolio, sin pago Amex'
+
+
+def test_report_separates_compensated_pairs_from_pending(tmp_path):
+    statement = tmp_path / 's.csv'
+    statement.write_text('Date,Merchant,Account,Amount,GL Account,Company\n10/21/2026,LRC,ANA,200.00,,RAS\n'
+                         '10/21/2026,LRC,ANA,-200.00,,RAS\n10/29/2026,AFFORDABLEHOUSING,ANA,119.00,,RAS\n')
+    db = tmp_path / 'ledger.db'
+    conn = sqlite3.connect(db)
+    conn.executescript("CREATE TABLE transactions(id INTEGER, provenance_hash TEXT); CREATE TABLE allocations(id INTEGER, transaction_id INTEGER);"
+                       "CREATE TABLE invoice_matches(allocation_id INTEGER, match_details_json TEXT);"
+                       "CREATE TABLE exceptions(allocation_id INTEGER, status TEXT, reason TEXT);"
+                       "INSERT INTO transactions VALUES (1,'h1'),(2,'h2'),(3,'h3'); INSERT INTO allocations VALUES (1,1),(2,2),(3,3);"
+                       "INSERT INTO exceptions VALUES (1,'PENDING','COMPENSATED_PURCHASE_CREDIT'),(2,'PENDING','COMPENSATED_PURCHASE_CREDIT'),"
+                       "(3,'PENDING','AMBIGUOUS_APPFOLIO_MATCH');")
+    conn.commit(); conn.close()
+    plan = dict(details=[dict(provenance_hash=h, row_number=n, date='2026-10-21', amount_cents=a, merchant_original='X', eligibility_state='REVIEW_REQUIRED')
+                         for h, n, a in [('h1', 2, 20000), ('h2', 3, -20000), ('h3', 4, 11900)]])
+    build_reconciliation_report(plan, [dict(provenance_hash=h, account_holder='ANA') for h in ('h1', 'h2', 'h3')], {}, db, statement, tmp_path / 'r.xlsx')
+    wb = load_workbook(tmp_path / 'r.xlsx')
+    labels = [r[9] for r in wb['Detalle'].iter_rows(min_row=2, values_only=True)]
+    assert labels == ['Compensado: cargo y devolución (sin registro)'] * 2 + ['Pendiente de registro / revisión']
+    assert 'Compensado: cargo y devolución (sin registro)' in [r[0] for r in wb['Resumen'].iter_rows(values_only=True)]

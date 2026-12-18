@@ -12,6 +12,8 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
 UNPAID_LABEL = 'Registrado en AppFolio, sin pago Amex'
+# Cargo y devolución que se anulan: no requieren registro ni respuesta del titular.
+COMPENSATED_LABEL = 'Compensado: cargo y devolución (sin registro)'
 STATE_LABELS = {
     'MATCHED_EXISTING': 'Registrado en AppFolio',
     'READY_TO_IMPORT': 'Listo para importar',
@@ -109,6 +111,8 @@ def build_reconciliation_report(plan, contexts, report, db, statement_path, outp
         label = STATE_LABELS.get(state, state)
         if state == 'MATCHED_EXISTING' and (m.get('appfolio_unpaid_cents') or 0) > 0:
             label = UNPAID_LABEL  # la factura existe pero el cargo de la tarjeta no se aplicó como pago
+        elif state == 'REVIEW_REQUIRED' and reasons.get(d['provenance_hash']) == ['COMPENSATED_PURCHASE_CREDIT']:
+            label = COMPENSATED_LABEL
         st = status.get(d['row_number'], '')
         if not has_status:
             contrast = ''
@@ -148,7 +152,8 @@ def build_reconciliation_report(plan, contexts, report, db, statement_path, outp
     r0 = 3 + len(info) + 1
     summary.cell(row=r0, column=1, value='Estado'); summary.cell(row=r0, column=2, value='Transacciones'); summary.cell(row=r0, column=3, value='Importe')
     _style_header(summary, r0, 3)
-    labels = [STATE_LABELS['MATCHED_EXISTING'], UNPAID_LABEL] + [v for k, v in STATE_LABELS.items() if k != 'MATCHED_EXISTING']
+    labels = [STATE_LABELS['MATCHED_EXISTING'], UNPAID_LABEL, STATE_LABELS['READY_TO_IMPORT'], COMPENSATED_LABEL,
+              STATE_LABELS['REVIEW_REQUIRED']]
     for n, label in enumerate(labels, r0 + 1):
         summary.cell(row=n, column=1, value=label)
         summary.cell(row=n, column=2, value=f'=COUNTIFS({rng("J")},A{n})')

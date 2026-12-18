@@ -125,7 +125,7 @@ def build_workbook(groups, options, path):
             c.font = body
     for col, width in zip('ABC', [75, 30, 50]):
         props.column_dimensions[col].width = width
-    menu = DataValidation(type='list', formula1=f'=Properties!$A$2:$A${len(options) + 1}', allow_blank=True,
+    menu = DataValidation(type='list', formula1=f'Properties!$A$2:$A${len(options) + 1}', allow_blank=True,
                           showErrorMessage=True, errorTitle='Property',
                           error='Choose a property from the list. If it is not listed, leave it blank and explain in Notes.',
                           showInputMessage=True, promptTitle='Property', prompt='Choose from the list')
